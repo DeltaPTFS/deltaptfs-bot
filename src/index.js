@@ -32,6 +32,7 @@ const { startHealthServer } = require('./health');
 const { INFO_MESSAGES, infoMessagePayload, missingBannerEnvironmentKeys } = require('./info');
 const { loadConfig, mergeGuildConfig } = require('./config');
 const { createDatabase } = require('./database');
+const { createTaskSystem } = require('./crew-tasks');
 const { createRobloxService } = require('./roblox-service');
 const { createRoleSyncService } = require('./role-sync');
 const { createAuthenticationService, formatAuthenticatedNickname, validateRpName } = require('./authentication-service');
@@ -84,6 +85,7 @@ const client = new Client({
 });
 const config = loadConfig();
 const database = createDatabase(config.databaseUrl);
+const crewTasks = createTaskSystem(client, config.databaseUrl);
 async function effectiveGuildConfig(guildId) {
   if (!database.configured) return config;
   return mergeGuildConfig(config, await database.getGuildConfig(guildId));
@@ -791,6 +793,7 @@ client.once(Events.ClientReady, async (readyClient) => {
     await postReplaceableUpdate(guild, { createOnly: true })
       .catch((error) => console.error(`Could not post update for ${guild.id}:`, error));
   }
+  crewTasks.start().catch(error => console.error('Crew tasks initialization failed:', error));
   scheduleWeeklyReports();
   const syncedGuilds = [config.guildId, process.env.DELTA_CREW_GUILD_ID].filter(Boolean);
   if (isSheetsConfigured() && syncedGuilds.length) {
@@ -2027,6 +2030,7 @@ client.on(Events.GuildMemberRemove, async (member) => {
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
+  if (await crewTasks.handle(interaction)) return;
   if (interaction.isButton() && interaction.customId === 'skymiles:open-website') {
     await handleWebsiteButton(interaction);
     return;
