@@ -21,6 +21,7 @@ const due = (s, required = true) => string(s, 'deadline', 'ISO date with offset,
 const urgency = (s, required = true) => s.addStringOption(o => o.setName('urgency').setDescription('Task priority').setRequired(required).addChoices(...['low','normal','high','critical'].map(v=>({name:v,value:v}))));
 const command = new SlashCommandBuilder().setName('task').setDescription('Delta crew operations assignments')
   .addSubcommand(s => urgency(due(string(string(member(s.setName('assign').setDescription('Assign a new task')), 'title','Assignment title',true,120), 'information','Task instructions',true,1500))))
+  .addSubcommand(s => urgency(due(string(string(s.setName('assign-role').setDescription('Assign each member of a crew department').addRoleOption(o=>o.setName('role').setDescription('Crew department role').setRequired(true)), 'title','Assignment title',true,120), 'information','Task instructions',true,1500))))
   .addSubcommand(s => urgency(due(string(string(id(s.setName('edit').setDescription('Edit an active task')), 'title','New title',false,120), 'information','New instructions',false,1500),false),false))
   .addSubcommand(s => due(id(s.setName('extend').setDescription('Extend an active task deadline'))))
   .addSubcommand(s => member(id(s.setName('reassign').setDescription('Transfer an active assignment'))))
@@ -37,6 +38,8 @@ function createTaskSystem(client, databaseUrl, env = process.env) {
   const leaders = roleIds(env.TASK_LEADERSHIP_ROLE_IDS);
   const logId = env.TASK_LOG_CHANNEL_ID;
   const reviewId = env.TASK_REVIEW_CHANNEL_ID || logId;
+  const contacts = roleIds(env.TASK_CONTACT_USER_IDS || '874702650845843466,1263248306264608871');
+  const contactText = 'If you cannot complete this assignment or have questions, contact ' + contacts.map(id=>'<@'+id+'>').join(' or ') + '.';
   const reminderHour = Number(env.TASK_REMINDER_HOUR_ET ?? 12);
   const enabled = Boolean(guildId && leaders.length && databaseUrl && Number.isInteger(reminderHour) && reminderHour >= 0 && reminderHour <= 23);
   const pool = enabled ? new Pool({connectionString: databaseUrl, ssl: env.NODE_ENV === 'production' ? {rejectUnauthorized:false} : undefined}) : null;
@@ -57,17 +60,18 @@ function createTaskSystem(client, databaseUrl, env = process.env) {
         {name:'Assignment',value:t.title},{name:'Information',value:t.information.slice(0,1024)},
         {name:'Deadline',value:'<t:'+Math.floor(new Date(t.deadline)/1000)+':F>',inline:true},
         {name:'Urgency',value:t.urgency.toUpperCase(),inline:true},{name:'Assigned by',value:'<@'+t.assigner_id+'>',inline:true})
-      .setFooter({text:'Delta Air Lines | Crew Operations • Roblox roleplay'});
+      .setFooter({text:'Delta Crew | Crew Operations • Roblox roleplay'});
+    embed.addFields({name:'Questions or availability',value:contactText});
+    if(t.department) embed.addFields({name:'Department',value:t.department});
+    if(t.loa_requested_at) embed.addFields({name:'LOA status',value:'Requested — awaiting leadership review'});
     if(t.information.length>1024) embed.addFields({name:'Information (continued)',value:t.information.slice(1024)});
     if(t.report) embed.addFields({name:'Latest report',value:String(t.report.summary).slice(0,1000)},{name:'Evidence / issues',value:([t.report.evidence,t.report.issues].filter(Boolean).join('\n')||'None').slice(0,1000)});
     if(t.feedback) embed.addFields({name:'Latest feedback',value:t.feedback.slice(0,500)});
     return embed;
   };
   const buttons = (t) => ACTIVE.includes(t.status) ? [new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId('crew-task:ack:'+t.id).setLabel('Acknowledge').setStyle(ButtonStyle.Success).setDisabled(t.status!=='assigned'),
-    new ButtonBuilder().setCustomId('crew-task:submit:'+t.id).setLabel('Submit Task').setStyle(ButtonStyle.Primary),
-    new ButtonBuilder().setCustomId('crew-task:question:'+t.id).setLabel('Ask a Question').setStyle(ButtonStyle.Secondary),
-    new ButtonBuilder().setCustomId('crew-task:extension:'+t.id).setLabel('Request Extension').setStyle(ButtonStyle.Secondary)
+    new ButtonBuilder().setCustomId('crew-task:submit:'+t.id).setLabel('Task Complete').setEmoji('✅').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId('crew-task:loa:'+t.id).setLabel('LOA Status').setEmoji('🕒').setStyle(ButtonStyle.Secondary).setDisabled(Boolean(t.loa_requested_at))
   )] : [];
   async function post(id, payload) {
     if(!id) return false;
@@ -93,9 +97,9 @@ function createTaskSystem(client, databaseUrl, env = process.env) {
   function modal(n, action) {
     const fields = action==='submit' ? [
       ['summary','What did you complete?',1000,true],['evidence','Evidence link or personnel involved',500,false],['issues','Issues / additional notes',500,false]
-    ] : [['detail',action==='question'?'Your question':'Requested deadline and reason',500,true]];
+    ] : [['detail',action==='question'?'Your question':action==='loa'?'Availability / LOA reason':'Requested deadline and reason',500,true]];
     return new ModalBuilder().setCustomId('crew-task:form-'+action+':'+n)
-      .setTitle(action==='submit'?'Submit Task Completion':action==='question'?'Ask a Question':'Request Deadline Extension')
+      .setTitle(action==='submit'?'Submit Task Completion':action==='question'?'Ask a Question':action==='loa'?'Request LOA Status':'Request Deadline Extension')
       .addComponents(...fields.map(([key,label,max,required])=>new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId(key).setLabel(label).setStyle(TextInputStyle.Paragraph).setMaxLength(max).setRequired(required))));
   }
   async function start() {
@@ -108,7 +112,9 @@ function createTaskSystem(client, databaseUrl, env = process.env) {
       report JSONB, feedback TEXT, audit JSONB NOT NULL DEFAULT '[]'::jsonb,
       last_reminder_day DATE, overdue_notified BOOLEAN NOT NULL DEFAULT FALSE,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    ); CREATE INDEX IF NOT EXISTS crew_tasks_guild_member ON crew_tasks(guild_id,assignee_id,status);`);
+    ); ALTER TABLE crew_tasks ADD COLUMN IF NOT EXISTS department TEXT;
+    ALTER TABLE crew_tasks ADD COLUMN IF NOT EXISTS loa_requested_at TIMESTAMPTZ;
+    CREATE INDEX IF NOT EXISTS crew_tasks_guild_member ON crew_tasks(guild_id,assignee_id,status);`);
     // Register only this command; do not replace other guild commands.
     const g=await guild(); await g.commands.create(command.toJSON()); ready=true;
     await tick().catch(e=>console.error('Crew reminder cycle:',e));
@@ -147,18 +153,29 @@ function createTaskSystem(client, databaseUrl, env = process.env) {
       if(component && !/^\d{1,15}$/.test(n||'')){await i.reply({content:'Invalid task ID.',...(i.inGuild()?{flags:MessageFlags.Ephemeral}:{})});return true;}
       // A modal must be the initial interaction response. No data is disclosed here;
       // the submitting user is checked against live guild membership and task ownership on submission.
-      if((i.isButton()&&['submit','question','extension'].includes(action)) || (slash&&action==='complete'&&n)){
+      if((i.isButton()&&['submit','question','extension','loa'].includes(action)) || (slash&&action==='complete'&&n)){
         await i.showModal(modal(n,action==='complete'?'submit':action));return true;
       }
       await i.deferReply(i.inGuild()?{flags:MessageFlags.Ephemeral}:{});
       const m=await fetchMember(i.user.id), leadership=isLeader(m);
       if(!m){await privateReply(i,'You must be a current Crew Server member.');return true;}
-      const leaderActions=['assign','edit','extend','reassign','cancel','review','remind','panel'];
+      const leaderActions=['assign','assign-role','edit','extend','reassign','cancel','review','remind','panel'];
       if(leaderActions.includes(action)&&!leadership){await privateReply(i,'Only authorized Delta Crew Leadership may do that.');return true;}
       if(['list','history','panel'].includes(action)){
         const all=action==='panel';
         const rows=await query('SELECT * FROM crew_tasks WHERE guild_id=$1 AND ($2::boolean OR assignee_id=$3) AND ($4::boolean OR status=ANY($5::text[])) ORDER BY deadline,id LIMIT 15',[guildId,all,i.user.id,action==='history', [...ACTIVE,'submitted']]);
         await privateReply(i,rows.length?rows.map(t=>fmt(t)+' · '+t.title+' · '+state(t)+(all?' · <@'+t.assignee_id+'>':'')).join('\n').slice(0,1900):'No matching assignments.');return true;
+      }
+      if(action==='assign-role'){
+        const role=i.options.getRole('role',true), d=deadline(i.options.getString('deadline',true));
+        if(!d||role.id===guildId||role.managed){await privateReply(i,'Choose a crew department role (not @everyone or a managed role) and a future ISO deadline.');return true;}
+        const members=(await (await guild()).members.fetch()).filter(m=>!m.user.bot&&m.roles.cache.has(role.id));
+        if(!members.size||members.size>50){await privateReply(i,'Select a department with 1–50 human members.');return true;}
+        const rows=await query('INSERT INTO crew_tasks(guild_id,assignee_id,assigner_id,title,information,deadline,urgency,audit,department) SELECT $1,u,$2,$3,$4,$5,$6,$7::jsonb,$8 FROM unnest($9::text[]) AS u RETURNING *',[guildId,i.user.id,i.options.getString('title',true),i.options.getString('information',true),d,i.options.getString('urgency',true),audit(i.user.id,'assigned-role',role.id),role.name,[...members.keys()]]);
+        let delivered=0;
+        for(const t of rows){if(await dm(t,'NEW TASK ASSIGNMENT')) delivered++;}
+        await log(rows[0],'Department assignment',i.user.id,role.name+' | '+rows.length+' individual tasks | '+delivered+' DMs delivered');
+        await privateReply(i,rows.length+' individual assignments created for '+role.name+'. '+delivered+' DMs delivered; '+(rows.length-delivered)+' failed. IDs: '+rows.map(fmt).join(', '));return true;
       }
       if(action==='assign'){
         const u=i.options.getUser('member',true), d=deadline(i.options.getString('deadline',true));
@@ -179,6 +196,9 @@ function createTaskSystem(client, databaseUrl, env = process.env) {
         const report={summary:i.fields.getTextInputValue('summary'),evidence:i.fields.getTextInputValue('evidence'),issues:i.fields.getTextInputValue('issues')};
         if(!report.summary.trim()){await privateReply(i,'Completion summary cannot be blank.');return true;}
         updated=await one("UPDATE crew_tasks SET status='submitted',report=$4::jsonb,updated_at=NOW(),audit=audit||$5::jsonb WHERE guild_id=$1 AND id=$2 AND assignee_id=$3 AND status=ANY($6::text[]) RETURNING *",[guildId,n,i.user.id,JSON.stringify(report),audit(i.user.id,'submitted',report),ACTIVE]);notice='Submitted for review';target=reviewId;
+      } else if(action==='form-loa'){
+        detail=i.fields.getTextInputValue('detail').trim();if(!detail){await privateReply(i,'Please provide your LOA reason.');return true;}
+        updated=await one('UPDATE crew_tasks SET loa_requested_at=NOW(),audit=audit||$4::jsonb,updated_at=NOW() WHERE guild_id=$1 AND id=$2 AND assignee_id=$3 AND status=ANY($5::text[]) AND loa_requested_at IS NULL RETURNING *',[guildId,n,i.user.id,audit(i.user.id,'loa-requested',detail),ACTIVE]);notice='LOA requested — awaiting leadership review';target=reviewId;
       } else if(['form-question','form-extension'].includes(action)){
         detail=i.fields.getTextInputValue('detail').trim();if(!detail){await privateReply(i,'Please provide details.');return true;}
         updated=await one('UPDATE crew_tasks SET audit=audit||$4::jsonb,updated_at=NOW() WHERE guild_id=$1 AND id=$2 AND assignee_id=$3 AND status=ANY($5::text[]) RETURNING *',[guildId,n,i.user.id,audit(i.user.id,action,detail),ACTIVE]);notice=action==='form-question'?'Question recorded':'Extension request recorded';target=reviewId;
@@ -198,7 +218,7 @@ function createTaskSystem(client, databaseUrl, env = process.env) {
       } else if(action==='reassign'){
         const u=i.options.getUser('member',true);
         if(u.bot||u.id===t.assignee_id||!await fetchMember(u.id)){await privateReply(i,'Select a different current human crew member.');return true;}
-        updated=await one("UPDATE crew_tasks SET assignee_id=$3,status='assigned',report=NULL,feedback=NULL,last_reminder_day=NULL,overdue_notified=false,updated_at=NOW(),audit=audit||$4::jsonb WHERE guild_id=$1 AND id=$2 AND status=ANY($5::text[]) AND assignee_id=$6 RETURNING *",[guildId,n,u.id,audit(i.user.id,'reassigned',{from:t.assignee_id,to:u.id}),ACTIVE,t.assignee_id]);notice='Task reassigned';
+        updated=await one("UPDATE crew_tasks SET assignee_id=$3,status='assigned',report=NULL,feedback=NULL,loa_requested_at=NULL,last_reminder_day=NULL,overdue_notified=false,updated_at=NOW(),audit=audit||$4::jsonb WHERE guild_id=$1 AND id=$2 AND status=ANY($5::text[]) AND assignee_id=$6 RETURNING *",[guildId,n,u.id,audit(i.user.id,'reassigned',{from:t.assignee_id,to:u.id}),ACTIVE,t.assignee_id]);notice='Task reassigned';
         if(updated) await dm({...t,status:'cancelled',feedback:'This task was transferred to another crew member.'},'ASSIGNMENT TRANSFERRED');
       } else if(action==='remind'){
         if(!ACTIVE.includes(t.status)){await privateReply(i,'Only outstanding tasks can be reminded.');return true;}
