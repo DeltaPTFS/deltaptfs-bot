@@ -14,5 +14,10 @@ test('deadlines require a future instant and explicit offset',()=>{
 });
 test('task command registers all expected subcommands',()=>{
   const names=command.toJSON().options.map(x=>x.name);
-  assert.deepEqual(names,['assign','edit','extend','reassign','cancel','complete','remind','list','panel','history','view','review']);
+  assert.deepEqual(names,['assign','assign-role','edit','extend','reassign','cancel','complete','remind','list','panel','history','view','review']);
+});
+
+test('role assignments require a department role',()=>{
+  const sub=command.toJSON().options.find(x=>x.name==='assign-role');
+  assert.equal(sub.options.find(x=>x.name==='role').required,true);
 });
