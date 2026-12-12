@@ -901,18 +901,7 @@ async function recordAudit(interaction, entry, embed) {
   if (database.configured) {
     try { await database.logRoleAction(entry); } catch (error) { console.error('Could not persist role audit:', error); }
   }
-  const logChannelId = guildConfig.logChannelId || config.logChannelId;
-  if (logChannelId) {
-    try {
-      const channel = await interaction.guild.channels.fetch(logChannelId);
-      const pingLeadership = ['KICK', 'BAN'].includes(entry.action);
-      if (channel?.isTextBased()) await channel.send({
-        content: pingLeadership ? `<@&${config.moderationLeadershipRoleId}>` : undefined,
-        embeds: [decorateLogEmbed(embed, interaction.guild)],
-        allowedMentions: { roles: pingLeadership ? [config.moderationLeadershipRoleId] : [] },
-      });
-    } catch (error) { console.error('Could not send staff log embed:', error); }
-  }
+
 }
 
 async function sendServerLog(guild, embed, pingLeadership = false) {
@@ -1887,10 +1876,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
   if (interaction.commandName === 'info') {
     await handleInfo(interaction);
-    return;
-  }
-  if (interaction.commandName === 'logs-update') {
-    await handleLogsUpdate(interaction);
     return;
   }
   if (interaction.commandName === 'authenticate') {
