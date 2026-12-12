@@ -32,6 +32,7 @@ const { startHealthServer } = require('./health');
 const { INFO_MESSAGES, infoMessagePayload, missingBannerEnvironmentKeys } = require('./info');
 const { loadConfig, mergeGuildConfig } = require('./config');
 const { createDatabase } = require('./database');
+const { createTaskSystem } = require('./crew-tasks');
 const { createRobloxService } = require('./roblox-service');
 const { createRoleSyncService } = require('./role-sync');
 const { createAuthenticationService, formatAuthenticatedNickname, validateRpName } = require('./authentication-service');
@@ -84,6 +85,7 @@ const client = new Client({
 });
 const config = loadConfig();
 const database = createDatabase(config.databaseUrl);
+const crewTasks = createTaskSystem(client, config.databaseUrl);
 async function effectiveGuildConfig(guildId) {
   if (!database.configured) return config;
   return mergeGuildConfig(config, await database.getGuildConfig(guildId));
@@ -1815,6 +1817,7 @@ client.on(Events.InviteCreate, async (invite) => {
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
+  if (await crewTasks.handle(interaction)) return;
   if (interaction.isButton() && interaction.customId === 'skymiles:open-website') {
     await handleWebsiteButton(interaction);
     return;
