@@ -701,19 +701,7 @@ client.on(Events.GuildMemberAdd, async (member) => {
   } catch (error) {
     console.error('Could not assign the Unauthenticated role:', error);
   }
-  const created = Math.floor(member.user.createdTimestamp / 1000);
-  await sendServerLog(member.guild, {
-    color: DELTA_COLORS.blue,
-    title: 'Member Joined',
-    description: `${member.user} has arrived in the Delta community.`,
-    fields: [
-      { name: 'Member', value: `${member.user} (${member.user.tag})` },
-      { name: 'Account Created', value: `<t:${created}:F> • <t:${created}:R>`, inline: true },
-      { name: 'Member Count', value: member.guild.memberCount.toLocaleString(), inline: true },
-      { name: 'Authentication', value: unauthenticated?.editable ? 'Unauthenticated role assigned' : 'Role unavailable or above the bot' },
-      { name: 'User ID', value: `\`${member.id}\`` },
-    ],
-  });
+
 });
 
 client.on(Events.GuildMemberUpdate, async (oldMember, newMember) => {
@@ -725,34 +713,6 @@ client.on(Events.GuildMemberUpdate, async (oldMember, newMember) => {
   if (newMember.guild.id === MAIN_DELTA_GUILD_ID &&
       addedRoles.some((role) => role.id === '1539005066512572568')) {
     void sendAuthenticatedWelcome(newMember);
-  }
-  if (addedRoles.length || removedRoles.length) {
-    const actor = await recentAuditActor(newMember.guild, AuditLogEvent.MemberRoleUpdate, newMember.id);
-    await sendServerLog(newMember.guild, {
-      color: 0x236192,
-      title: 'Member Roles Updated',
-      fields: [
-        { name: 'Member', value: `${newMember} (${newMember.user.tag})` },
-        { name: 'Added', value: addedRoles.length ? addedRoles.map(String).join(', ').slice(0, 1024) : 'None' },
-        { name: 'Removed', value: removedRoles.length ? removedRoles.map(String).join(', ').slice(0, 1024) : 'None' },
-        { name: 'Executed By', value: executedBy(actor) },
-      ],
-      timestamp: new Date().toISOString(),
-    });
-  }
-  if (oldMember.communicationDisabledUntilTimestamp !== newMember.communicationDisabledUntilTimestamp) {
-    const actor = await recentAuditActor(newMember.guild, AuditLogEvent.MemberUpdate, newMember.id);
-    await sendServerLog(newMember.guild, {
-      color: 0xC8102E,
-      title: newMember.communicationDisabledUntilTimestamp ? 'Member Timed Out' : 'Member Timeout Removed',
-      fields: [
-        { name: 'Member', value: `${newMember} (${newMember.user.tag})` },
-        { name: 'Until', value: newMember.communicationDisabledUntilTimestamp
-          ? `<t:${Math.floor(newMember.communicationDisabledUntilTimestamp / 1000)}:F>` : 'No longer timed out' },
-        { name: 'Executed By', value: executedBy(actor) },
-      ],
-      timestamp: new Date().toISOString(),
-    });
   }
   if (oldMember.nickname === newMember.nickname || !database.configured) return;
   try {
@@ -779,7 +739,6 @@ client.once(Events.ClientReady, async (readyClient) => {
   try {
     await readyClient.application.commands.set([
       setupCommand.toJSON(), skyMilesSignupCommand.toJSON(), skyMilesLedgerCommand.toJSON(), amexCommand.toJSON(), versionCommand.toJSON(), infoCommand.toJSON(),
-      logsUpdateCommand.toJSON(),
       updateCommand.toJSON(), getRoleCommand.toJSON(), authenticateCommand.toJSON(), unlinkCommand.toJSON(),
       authenticationConfigCommand.toJSON(), authenticationPanelCommand.toJSON(), createButtonCommand.toJSON(),
       reactionRoleCommand.toJSON(), timeoutCommand.toJSON(), kickCommand.toJSON(), banCommand.toJSON(),
@@ -789,12 +748,6 @@ client.once(Events.ClientReady, async (readyClient) => {
   } catch (error) {
     console.error('Discord command registration failed:', error);
   }
-  for (const guild of readyClient.guilds.cache.values()) {
-    await postReplaceableUpdate(guild, { createOnly: true })
-      .catch((error) => console.error(`Could not post update for ${guild.id}:`, error));
-  }
-  crewTasks.start().catch(error => console.error('Crew tasks initialization failed:', error));
-  scheduleWeeklyReports();
   const syncedGuilds = [config.guildId, process.env.DELTA_CREW_GUILD_ID].filter(Boolean);
   if (isSheetsConfigured() && syncedGuilds.length) {
     syncAllGuilds(readyClient, syncedGuilds).catch(console.error);
@@ -1840,7 +1793,6 @@ async function handleNewsletter(interaction) {
       ],
       timestamp: new Date().toISOString(),
     };
-    await sendServerLog(interaction.guild, summary);
     await interaction.editReply({ embeds: [summary] });
   } catch (error) {
     console.error('Newsletter delivery failed:', error);
@@ -1853,118 +1805,16 @@ async function handleNewsletter(interaction) {
 client.on(Events.MessageReactionAdd, (reaction, user) => applyReactionRole(reaction, user, true));
 client.on(Events.MessageReactionRemove, (reaction, user) => applyReactionRole(reaction, user, false));
 
-const intentionallyDeletedMessages = new Set();
-const messageSnapshots = createMessageSnapshotCache();
-
 client.on(Events.MessageCreate, async (message) => {
-  messageSnapshots.remember(message);
   if (!message.inGuild() || message.author.bot || !containsDiscordInvite(message.content)) return;
   if (isTicketChannel(message.channel)) return;
   const member = message.member || await message.guild.members.fetch(message.author.id).catch(() => null);
   if (memberAtOrAboveRole(member, config.unauthenticatedRoleId)) return;
   try {
-    intentionallyDeletedMessages.add(message.id);
     await message.delete();
-    setTimeout(() => intentionallyDeletedMessages.delete(message.id), 10_000).unref?.();
-    await sendServerLog(message.guild, {
-      color: 0xC8102E,
-      title: 'Unauthorized Invite Removed',
-      fields: [
-        { name: 'Member', value: `${message.author} (${message.author.tag})` },
-        { name: 'Channel', value: `${message.channel}` },
-        { name: 'Message', value: messageDescription(message) },
-        { name: 'Executed By', value: `${client.user} (automatic invite enforcement)` },
-      ],
-      timestamp: new Date().toISOString(),
-    });
   } catch (error) {
-    intentionallyDeletedMessages.delete(message.id);
     console.error('Could not remove unauthorized invite:', error);
   }
-});
-
-client.on(Events.MessageDelete, async (message) => {
-  const snapshot = messageSnapshots.take(message.id);
-  if (!message.guild || intentionallyDeletedMessages.delete(message.id)) return;
-  const authorId = message.author?.id || snapshot?.authorId;
-  const actor = authorId
-    ? await recentAuditActor(message.guild, AuditLogEvent.MessageDelete, authorId)
-    : null;
-  await sendServerLog(message.guild, {
-    color: 0xC8102E,
-    title: 'Message Deleted',
-    fields: [
-      { name: 'Author', value: message.author
-        ? `${message.author} (${message.author.tag})`
-        : snapshot?.authorId ? `<@${snapshot.authorId}> (${snapshot.authorTag || snapshot.authorId})` : 'Unknown or uncached' },
-      { name: 'Channel', value: message.channel ? `${message.channel}` : 'Unknown' },
-      { name: 'Deleted Message', value: messageDescription({ content: message.content || snapshot?.content }) },
-      { name: 'Executed By', value: executedBy(actor, message.author
-        ? `${message.author} (${message.author.tag}) — likely self-deleted` : 'Unknown (audit entry unavailable)') },
-    ],
-    timestamp: new Date().toISOString(),
-  });
-});
-
-client.on(Events.MessageBulkDelete, async (messages, channel) => {
-  const guild = channel.guild;
-  if (!guild) return;
-  const count = [...messages.keys()].filter((id) => {
-    messageSnapshots.take(id);
-    return !intentionallyDeletedMessages.delete(id);
-  }).length;
-  if (!count) return;
-  const actor = await recentAuditActor(guild, AuditLogEvent.MessageBulkDelete, channel.id);
-  await sendServerLog(guild, {
-    color: 0xC8102E,
-    title: 'Messages Bulk Deleted',
-    fields: [
-      { name: 'Channel', value: `${channel}` },
-      { name: 'Messages', value: String(count) },
-      { name: 'Executed By', value: executedBy(actor) },
-    ],
-    timestamp: new Date().toISOString(),
-  });
-});
-
-client.on(Events.MessageUpdate, async (oldMessage, newMessage) => {
-  if (newMessage.partial) await newMessage.fetch().catch(() => null);
-  const previous = messageSnapshots.get(newMessage.id);
-  const before = oldMessage.content || previous?.content || '';
-  messageSnapshots.remember(newMessage);
-  if (!newMessage.guild || newMessage.author?.bot || before === newMessage.content) return;
-  await sendServerLog(newMessage.guild, {
-    color: 0x236192,
-    title: 'Message Edited',
-    fields: [
-      { name: 'Author', value: newMessage.author ? `${newMessage.author} (${newMessage.author.tag})` : 'Unknown or uncached' },
-      { name: 'Channel', value: `${newMessage.channel}` },
-      { name: 'Before', value: messageDescription({ content: before }).slice(0, 1024) },
-      { name: 'After', value: messageDescription(newMessage).slice(0, 1024) },
-      { name: 'Executed By', value: executedBy(newMessage.author) },
-      { name: 'Message', value: `[Jump to message](${newMessage.url})` },
-    ],
-    timestamp: new Date().toISOString(),
-  });
-});
-
-client.on(Events.AutoModerationActionExecution, async (execution) => {
-  const member = execution.member || await execution.guild.members.fetch(execution.userId).catch(() => null);
-  const rule = await execution.guild.autoModerationRules.fetch(execution.ruleId).catch(() => null);
-  const actionNames = { 1: 'Message blocked', 2: 'Alert sent', 3: 'Member timed out', 4: 'Interaction blocked' };
-  await sendServerLog(execution.guild, {
-    color: DELTA_COLORS.red,
-    title: 'AutoMod Violation Detected',
-    description: 'Discord AutoMod intervened to protect the Delta community.',
-    fields: [
-      { name: 'Member', value: member ? `${member} (${member.user.tag})` : `<@${execution.userId}>` },
-      { name: 'Rule', value: rule?.name || `Rule ${execution.ruleId}`, inline: true },
-      { name: 'Action', value: actionNames[execution.action.type] || `Type ${execution.action.type}`, inline: true },
-      { name: 'Channel', value: execution.channel ? `${execution.channel}` : `<#${execution.channelId}>` },
-      { name: 'Matched Content', value: (execution.matchedContent || execution.content || '*Content was withheld by Discord.*').slice(0, 1024) },
-      { name: 'User ID', value: `\`${execution.userId}\`` },
-    ],
-  }, execution.action.type === 3);
 });
 
 client.on(Events.InviteCreate, async (invite) => {
@@ -1974,59 +1824,7 @@ client.on(Events.InviteCreate, async (invite) => {
   try { await invite.delete('Invite creation is restricted below the configured access role'); } catch (error) {
     console.error('Could not revoke unauthorized invite:', error);
   }
-  await sendServerLog(invite.guild, {
-    color: 0xC8102E,
-    title: 'Unauthorized Server Invite Revoked',
-    fields: [
-      { name: 'Created By', value: `${invite.inviter} (${invite.inviter.tag})` },
-      { name: 'Channel', value: invite.channel ? `${invite.channel}` : 'Unknown' },
-      { name: 'Invite Code', value: `\`${invite.code}\`` },
-      { name: 'Executed By', value: executedBy(invite.inviter) },
-      { name: 'Revoked By', value: `${client.user} (automatic invite enforcement)` },
-    ],
-    timestamp: new Date().toISOString(),
-  });
-});
 
-client.on(Events.GuildBanAdd, async (ban) => {
-  const actor = await recentAuditActor(ban.guild, AuditLogEvent.MemberBanAdd, ban.user.id);
-  await sendServerLog(ban.guild, {
-    color: 0xC8102E,
-    title: 'Member Banned',
-    fields: [
-      { name: 'Member', value: `${ban.user} (${ban.user.tag})` },
-      { name: 'Reason', value: ban.reason || 'No reason available' },
-      { name: 'Executed By', value: executedBy(actor) },
-    ],
-    timestamp: new Date().toISOString(),
-  }, true);
-});
-
-client.on(Events.GuildMemberRemove, async (member) => {
-  let kick = null;
-  try {
-    const logs = await member.guild.fetchAuditLogs({ type: AuditLogEvent.MemberKick, limit: 1 });
-    const entry = logs.entries.first();
-    if (entry?.target?.id === member.id && Date.now() - entry.createdTimestamp < 10_000) kick = entry;
-  } catch (error) {
-    console.warn('Could not inspect kick audit log:', error.message);
-  }
-  await sendServerLog(member.guild, {
-    color: kick ? 0xC8102E : 0x6B7280,
-    title: kick ? 'Member Kicked' : 'Member Left',
-    fields: [
-      { name: 'Member', value: `${member.user} (${member.user.tag})` },
-      { name: 'Joined Server', value: member.joinedTimestamp ? `<t:${Math.floor(member.joinedTimestamp / 1000)}:F> • <t:${Math.floor(member.joinedTimestamp / 1000)}:R>` : 'Unknown' },
-      { name: 'Member Count', value: member.guild.memberCount.toLocaleString(), inline: true },
-      { name: 'User ID', value: `\`${member.id}\``, inline: true },
-      ...(kick ? [
-        { name: 'Moderator', value: kick.executor ? `${kick.executor} (${kick.executor.tag})` : 'Unknown' },
-        { name: 'Reason', value: kick.reason || 'No reason available' },
-      ] : []),
-      ...(!kick ? [{ name: 'Executed By', value: 'Member departure (not a moderation action)' }] : []),
-    ],
-    timestamp: new Date().toISOString(),
-  }, Boolean(kick));
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
