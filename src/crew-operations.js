@@ -20,12 +20,8 @@ const POSITIONS = Object.freeze({
 });
 const choices = Object.entries(POSITIONS).map(([value,p])=>({name:p.label,value}));
 const positionOption = o => o.setName('position').setDescription('Leadership position').setRequired(true).addChoices(...choices);
-const roleCommand = new SlashCommandBuilder().setName('crew-role').setDescription('Founder: connect and assign Delta Crew leadership roles')
-  .addSubcommand(s=>s.setName('roster').setDescription('Show configured leadership positions and role links'))
-  .addSubcommand(s=>s.setName('link').setDescription('Link a main leadership position to a role in this Crew server')
-    .addStringOption(positionOption).addRoleOption(o=>o.setName('role').setDescription('Existing Delta Crew role').setRequired(true)))
-  .addSubcommand(s=>s.setName('sync').setDescription('Assign linked Crew roles to the verified leadership roster')
-    .addStringOption(o=>o.setName('position').setDescription('One position; omit to sync all eight').addChoices(...choices)));
+const roleCommand = new SlashCommandBuilder().setName('crew-role').setDescription('Founder: inspect main-server Delta leadership roles')
+  .addSubcommand(s=>s.setName('roster').setDescription('Show current verified main-server leadership role holders'));
 const taskCommand = new SlashCommandBuilder().setName('crew-task').setDescription('Founder: assign and track private leadership assignments')
   .addSubcommand(s=>s.setName('assign').setDescription('Send an assignment to the verified holders of a position')
     .addStringOption(positionOption)
@@ -45,9 +41,6 @@ function storage() {
 }
 async function init() {
   if (!initPromise) initPromise=storage().query(`
-    CREATE TABLE IF NOT EXISTS delta_crew_role_links (
-      position TEXT PRIMARY KEY, crew_role_id TEXT NOT NULL UNIQUE, updated_by TEXT NOT NULL
-    );
     CREATE TABLE IF NOT EXISTS delta_crew_tasks (
       id UUID PRIMARY KEY, position TEXT NOT NULL, title TEXT NOT NULL, details TEXT NOT NULL,
       due TEXT, assigned_by TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT NOW()
@@ -67,65 +60,28 @@ async function context(interaction) {
   if (!actor.roles.cache.has(FOUNDER_ROLE_ID)) return null;
   return {main,crew:interaction.guild};
 }
-async function verifiedMembers(main,crew,position) {
+async function verifiedMembers(main,position) {
   const p=POSITIONS[position];
-  const result=[];
-  for (const id of p.members) {
-    const mainMember=await main.members.fetch({user:id,force:true}).catch(()=>null);
-    const crewMember=await crew.members.fetch({user:id,force:true}).catch(()=>null);
-    result.push({id,member:mainMember?.roles.cache.has(p.mainRole) && crewMember && !crewMember.user.bot ? crewMember : null});
-  }
-  return result;
-}
-async function getLink(key) {
-  const q=await storage().query('SELECT crew_role_id FROM delta_crew_role_links WHERE position=$1',[key]);
-  return q.rows[0]?.crew_role_id;
-}
-async function roleFor(crew,key) {
-  const id=await getLink(key);
-  return id?await crew.roles.fetch(id).catch(()=>null):null;
-}
-function checkRole(crew,role) {
-  if (!role || role.guild.id!==CREW_GUILD_ID || role.id===crew.id || role.managed || !role.editable) throw new Error('Select an existing, non-managed Crew role below the bot.');
+  const role=await main.roles.fetch(p.mainRole);
+  if (!role) throw new Error('Configured main-server role not found: '+p.label);
+  const members=await main.members.fetch();
+  return [...members.values()].filter(m=>!m.user.bot && m.roles.cache.has(p.mainRole)).map(member=>({id:member.id,member}));
 }
 async function handleRole(interaction) {
   await interaction.deferReply({ephemeral:true});
   try {
     const ctx=await context(interaction);
-    if (!ctx) return interaction.editReply('Only the two verified Delta Founders may manage roles inside Delta Crew.');
-    await init();
-    const action=interaction.options.getSubcommand(), {main,crew}=ctx;
-    if (action==='roster') {
-      const lines=[];
-      for (const [key,p] of Object.entries(POSITIONS)) {
-        const role=await roleFor(crew,key);
-        lines.push('**'+p.label+'** — '+(role?'<@&'+role.id+'>':'Not linked')+'\n'+p.members.map(id=>'<@'+id+'>').join(', '));
-      }
-      return interaction.editReply({content:lines.join('\n'),allowedMentions:{parse:[]}});
-    }
-    if (action==='link') {
-      const key=interaction.options.getString('position',true), role=interaction.options.getRole('role',true);
-      checkRole(crew,role);
-      await storage().query('INSERT INTO delta_crew_role_links(position,crew_role_id,updated_by) VALUES($1,$2,$3) ON CONFLICT(position) DO UPDATE SET crew_role_id=EXCLUDED.crew_role_id,updated_by=EXCLUDED.updated_by',[key,role.id,interaction.user.id]);
-      return interaction.editReply({content:'Linked **'+POSITIONS[key].label+'** to <@&'+role.id+'>. Use /crew-role sync to assign it.',allowedMentions:{parse:[]}});
-    }
-    const selected=interaction.options.getString('position');
+    if (!ctx) return interaction.editReply('Only the two verified Delta Founders may view this roster inside Delta Crew.');
+    const members=await ctx.main.members.fetch();
     const lines=[];
-    for (const key of selected?[selected]:Object.keys(POSITIONS)) {
-      const p=POSITIONS[key],role=await roleFor(crew,key);
-      if (!role) {lines.push(p.label+': not linked');continue;}
-      try {checkRole(crew,role);} catch(e){lines.push(p.label+': '+e.message);continue;}
-      for (const {id,member} of await verifiedMembers(main,crew,key)) {
-        if (!member) {lines.push(p.label+' / <@'+id+'>: missing source role or Crew membership');continue;}
-        if (member.roles.cache.has(role.id)) {lines.push(p.label+' / <@'+id+'>: already assigned');continue;}
-        try {
-          await member.roles.add(role,'Delta Crew roster sync by '+interaction.user.id);
-          lines.push(p.label+' / <@'+id+'>: assigned');
-        } catch(e){lines.push(p.label+' / <@'+id+'>: assignment failed (check permissions/hierarchy)');}
-      }
+    for (const p of Object.values(POSITIONS)) {
+      const role=await ctx.main.roles.fetch(p.mainRole);
+      const holders=role?[...members.values()].filter(m=>!m.user.bot && m.roles.cache.has(role.id)):[];
+      lines.push('**'+p.label+'** — '+(role?'Main server role connected':'Main server role missing')+'\n'+(holders.map(m=>'<@'+m.id+'>').join(', ')||'No current holders'));
     }
-    return interaction.editReply({content:lines.join('\n'),allowedMentions:{parse:[]}});
-  } catch(e){console.error('Crew role command failed:',e);return interaction.editReply('Crew role operation failed. Check PostgreSQL, bot permissions, or whether this role is already linked.');}
+    const output=lines.join('\n');
+    return interaction.editReply({content:output.length<=2000?output:output.slice(0,1960)+'\n[Additional holders omitted]',allowedMentions:{parse:[]}});
+  } catch(e){console.error('Crew roster command failed:',e);return interaction.editReply('Unable to read the main-server roster. Check bot membership and Server Members intent.');}
 }
 const validId=id=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
 function buttons(id,complete=false) {
@@ -151,10 +107,9 @@ async function handleTask(interaction) {
       const q=await storage().query('SELECT t.title,r.user_id,r.delivery,r.status FROM delta_crew_tasks t JOIN delta_crew_task_recipients r ON r.task_id=t.id WHERE t.id=$1',[id]);
       return interaction.editReply({content:q.rows.length?'**'+q.rows[0].title+'**\n'+q.rows.map(r=>'<@'+r.user_id+'> — '+r.delivery+' / '+r.status).join('\n'):'Assignment not found.',allowedMentions:{parse:[]}});
     }
-    const key=interaction.options.getString('position',true), role=await roleFor(ctx.crew,key);
-    if (!role) return interaction.editReply('Link this position to its Crew role first using /crew-role link.');
-    const recipients=(await verifiedMembers(ctx.main,ctx.crew,key)).filter(r=>r.member?.roles.cache.has(role.id));
-    if (!recipients.length) return interaction.editReply('No verified roster members have this linked Crew role. Run /crew-role sync first.');
+    const key=interaction.options.getString('position',true);
+    const recipients=await verifiedMembers(ctx.main,key);
+    if (!recipients.length) return interaction.editReply('No current members hold this role in the main Delta server.');
     const id=randomUUID(),title=interaction.options.getString('title',true),details=interaction.options.getString('details',true),due=interaction.options.getString('due');
     const db=storage(), connection=await db.connect();
     try {
@@ -174,7 +129,7 @@ async function handleTask(interaction) {
       await db.query('UPDATE delta_crew_task_recipients SET delivery=$3,updated_at=NOW() WHERE task_id=$1 AND user_id=$2',[id,r.id,delivery]);
       lines.push('<@'+r.id+'>: '+delivery);
     }
-    return interaction.editReply({content:'Assignment ID: `'+id+'`\n'+lines.join('\n'),allowedMentions:{parse:[]}});
+    return interaction.editReply({content:'Assignment ID: `'+id+'`\n'+lines.join('\n').slice(0,1850),allowedMentions:{parse:[]}});
   }catch(e){console.error('Crew task command failed:',e);return interaction.editReply('Crew assignment operation failed. Check the bot and database configuration.');}
 }
 async function handleButton(interaction) {
