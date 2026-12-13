@@ -22,6 +22,7 @@ const {
 const { createWebsiteSyncHandler } = require('./website-sync');
 const { websiteConfigured, skyMiles } = require('./website-client');
 const { webNewsCommand, handleWebNews } = require('./web-news');
+const crewOperations = require('./crew-operations');
 const { startWebsiteReleaseMonitor } = require('./website-release');
 const {hasSkyMilesAdminRole} = require('./skymiles-admin');
 const { flightHostCommand, handleFlightHost } = require('./flight-host');
@@ -740,13 +741,13 @@ client.once(Events.ClientReady, async (readyClient) => {
       updateCommand.toJSON(), getRoleCommand.toJSON(), authenticateCommand.toJSON(), unlinkCommand.toJSON(),
       authenticationConfigCommand.toJSON(), authenticationPanelCommand.toJSON(), createButtonCommand.toJSON(),
       reactionRoleCommand.toJSON(), timeoutCommand.toJSON(), kickCommand.toJSON(), banCommand.toJSON(),
-      deleteCommand.toJSON(), newsletterCommand.toJSON(), webNewsCommand.toJSON(), flightHostCommand.toJSON(), rosterCommand.toJSON(), flightFormatCommand.toJSON(),
+      deleteCommand.toJSON(), newsletterCommand.toJSON(), webNewsCommand.toJSON(), flightHostCommand.toJSON(), rosterCommand.toJSON(), flightFormatCommand.toJSON(), crewOperations.roleCommand.toJSON(), crewOperations.taskCommand.toJSON(),
     ]);
     console.log(`Ready as ${readyClient.user.tag} (version ${botVersion}). Commands are registered.`);
   } catch (error) {
     console.error('Discord command registration failed:', error);
   }
-  const syncedGuilds = [config.guildId, process.env.DELTA_CREW_GUILD_ID].filter(Boolean);
+  const syncedGuilds = [config.guildId, crewOperations.CREW_GUILD_ID].filter(Boolean);
   if (isSheetsConfigured() && syncedGuilds.length) {
     syncAllGuilds(readyClient, syncedGuilds).catch(console.error);
     setInterval(() => syncAllGuilds(readyClient, syncedGuilds).catch(console.error), 6 * 60 * 60 * 1000).unref();
@@ -783,7 +784,7 @@ async function skyMilesAdminAllowed(interaction) {
 }
 
 async function handleSkyMiles(interaction) {
-  const approvedGuilds = [config.guildId, process.env.DELTA_CREW_GUILD_ID].filter(Boolean);
+  const approvedGuilds = [config.guildId, crewOperations.CREW_GUILD_ID].filter(Boolean);
   if (!interaction.inGuild() || !approvedGuilds.includes(interaction.guildId)) {
     await interaction.reply({ content: 'SkyMiles is available in Delta Air Lines community servers only.', ephemeral: true });
     return;
@@ -1815,6 +1816,9 @@ client.on(Events.InviteCreate, async (invite) => {
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
+  if (interaction.isButton() && interaction.customId.startsWith('crew-task:')) { await crewOperations.handleButton(interaction); return; }
+  if (interaction.isChatInputCommand() && interaction.commandName === 'crew-role') { await crewOperations.handleRole(interaction); return; }
+  if (interaction.isChatInputCommand() && interaction.commandName === 'crew-task') { await crewOperations.handleTask(interaction); return; }
   if (interaction.isButton() && interaction.customId === 'skymiles:open-website') {
     await handleWebsiteButton(interaction);
     return;
@@ -1851,7 +1855,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
 
   if (interaction.commandName === 'sync-roster') {
-    await handleRosterSync(interaction, client, [config.guildId, process.env.DELTA_CREW_GUILD_ID].filter(Boolean));
+    await handleRosterSync(interaction, client, [config.guildId, crewOperations.CREW_GUILD_ID].filter(Boolean));
     return;
   }
 
