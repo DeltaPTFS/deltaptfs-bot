@@ -46,14 +46,13 @@ function deadline(value) {
 }
 function header(title){return '## '+E.delta+' '+title+' | '+E.sky+'\n-# '+E.blank+E.down+' 1021 N Outer Loop Rd, East Point, GA, 30344.\n\n';}
 const footer='\n\n-# '+E.wing+' **Keep Climbing, Delta Air Lines.**';
-function assignedTaskMessage(key,title,details,due,ids){
-  const hr=key==='people';
-  const who=ids.map(id=>'<@'+id+'>').join(' ');
+function assignedTaskMessage(group,tasks){
+  const hr=group==='people';
+  const rows=tasks.flatMap(t=>t.recipients.map(r=>'> '+E.name+' **<@'+r.id+'> -** ['+t.details+']\n> '+E.blank+' '+E.down+' **Complete** by ['+t.dueText+']'));
   return header('Assigned Tasks')+
     '> '+E.blue+' **Hello Delta '+(hr?'Human Resources':'Leadership')+'!** Delta Air Lines Leadership has **assigned tasks** below for **completion.**\n\n'+
     '> '+E.red+' **Please view** all **relevant information** relating to your **assigned task.** If you have **any questions,** please ping the **appropriate** Leadership member. Failure to complete any **assigned tasks** can and **will** result in action **determined** by **'+(hr?'Delta Leadership':'Delta Board of Directors')+'.**\n\n'+
-    '> '+E.name+' **'+POSITIONS[key].label+' — '+title+' -** '+details+'\n'+
-    '> '+E.blank+' '+E.down+' **Complete** by '+due+footer+'\n\n'+who;
+    rows.join('\n')+footer;
 }
 function dmMessage(key,title,details,due,id){
   const f=FORMATS[key];
@@ -65,11 +64,19 @@ const positionOption = o => o.setName('position').setDescription('Leadership pos
 const roleCommand = new SlashCommandBuilder().setName('crew-role').setDescription('Founder: inspect main-server Delta leadership roles')
   .addSubcommand(s=>s.setName('roster').setDescription('Show current verified main-server leadership role holders'));
 const taskCommand = new SlashCommandBuilder().setName('crew-task').setDescription('Founder: assign and track private leadership assignments')
-  .addSubcommand(s=>s.setName('assign').setDescription('Send an assignment to the verified holders of a position')
-    .addStringOption(positionOption)
-    .addStringOption(o=>o.setName('title').setDescription('Assignment title').setMaxLength(150).setRequired(true))
-    .addStringOption(o=>o.setName('details').setDescription('Assignment instructions').setMaxLength(800).setRequired(true))
-    .addStringOption(o=>o.setName('due').setDescription('Discord timestamp, Unix seconds or ISO date with timezone').setMaxLength(100)))
+  .addSubcommand(s=>{
+    s.setName('assign').setDescription('Assign tasks to up to eight leadership positions in one command')
+      .addStringOption(positionOption)
+      .addStringOption(o=>o.setName('title').setDescription('Assignment title for private DMs').setMaxLength(150).setRequired(true))
+      .addStringOption(o=>o.setName('details').setDescription('Instructions for first position; default for others').setMaxLength(800).setRequired(true))
+      .addStringOption(o=>o.setName('due').setDescription('Default deadline: Discord timestamp, Unix seconds or ISO date').setMaxLength(100));
+    for(let n=2;n<=8;n++){
+      s.addStringOption(o=>o.setName('position'+n).setDescription('Additional leadership position '+n).addChoices(...choices))
+       .addStringOption(o=>o.setName('details'+n).setDescription('Optional separate instructions for position '+n).setMaxLength(800))
+       .addStringOption(o=>o.setName('due'+n).setDescription('Optional separate deadline for position '+n).setMaxLength(100));
+    }
+    return s;
+  })
   .addSubcommand(s=>s.setName('status').setDescription('View assignment progress and delivery status')
     .addStringOption(o=>o.setName('id').setDescription('Assignment ID from the confirmation').setRequired(true)))
   .addSubcommand(s=>s.setName('recent').setDescription('Show the latest ten assignments'));
@@ -194,31 +201,54 @@ async function handleTask(interaction) {
       const q={rows:await taskStatus(id)};
       return interaction.editReply({content:q.rows.length?'**'+q.rows[0].title+'**\n'+q.rows.map(r=>'<@'+r.user_id+'> — '+r.delivery+' / '+r.status).join('\n'):'Assignment not found.',allowedMentions:{parse:[]}});
     }
-    const key=interaction.options.getString('position',true);
-    const recipients=await verifiedMembers(ctx.main,key);
-    if (!recipients.length) return interaction.editReply('No current members hold this role in the main Delta server.');
-    const id=randomUUID(),title=interaction.options.getString('title',true),details=interaction.options.getString('details',true),due=interaction.options.getString('due');
-    let dueText;
-    try {dueText=deadline(due);}catch(e){return interaction.editReply(e.message);}
-    const channelId=key==='people'?ASSIGNED_TASK_CHANNELS.people:ASSIGNED_TASK_CHANNELS.leadership;
-    const assignedChannel=await ctx.crew.channels.fetch(channelId).catch(()=>null);
-    if(!assignedChannel?.isTextBased()||assignedChannel.guildId!==CREW_GUILD_ID)return interaction.editReply('Configured assigned-tasks channel is missing or inaccessible in Delta Crew.');
-    const ids=recipients.map(r=>r.id);
-    const content=assignedTaskMessage(key,title,details,dueText,ids);
-    if(content.length>2000||dmMessage(key,title,details,dueText,id).length>2000)return interaction.editReply('Assignment is too long for Discord. Shorten the title or instructions.');
-    await saveTask(id,key,title,details,due,interaction.user.id,recipients);
-    let posted;
-    try {posted=await assignedChannel.send({content,files:[DIVIDER],allowedMentions:{parse:[],users:ids}});}
-    catch(e){console.error('Assigned-task post failed:',e);return interaction.editReply('Assignment recorded but assigned-task posting failed; no DMs sent. ID: '+id);}
-    const lines=[];
-    for (const r of recipients) {
-      let delivery='delivered';
-      try {await r.member.send({content:dmMessage(key,title,details,dueText,id),files:[DIVIDER],components:[buttons(id)],allowedMentions:{parse:[]}});}
-      catch(e){delivery='failed';}
-      await updateDelivery(id,r.id,delivery);
-      lines.push('<@'+r.id+'>: '+delivery);
+    const title=interaction.options.getString('title',true);
+    const defaultDetails=interaction.options.getString('details',true),defaultDue=interaction.options.getString('due');
+    const tasks=[],seen=new Set();
+    for(let n=1;n<=8;n++){
+      const suffix=n===1?'':String(n);
+      const key=interaction.options.getString('position'+suffix);
+      const details=interaction.options.getString('details'+suffix);
+      const due=interaction.options.getString('due'+suffix);
+      if(!key){if(details||due)return interaction.editReply('Select position '+n+' before entering its details or deadline.');continue;}
+      if(seen.has(key))return interaction.editReply('Select each position only once.');
+      seen.add(key);
+      const recipients=await verifiedMembers(ctx.main,key);
+      if(!recipients.length)return interaction.editReply('No current main-server role holders for '+POSITIONS[key].label+'.');
+      const t={id:randomUUID(),key,title,details:details||defaultDetails,due:due||defaultDue,recipients};
+      try{t.dueText=deadline(t.due);}catch(e){return interaction.editReply(POSITIONS[key].label+': '+e.message);}
+      if(dmMessage(key,title,t.details,t.dueText,t.id).length>2000)return interaction.editReply('DM instructions are too long for '+POSITIONS[key].label+'.');
+      tasks.push(t);
     }
-    return interaction.editReply({content:'Assignment ID: `'+id+'`\nAssigned tasks: '+posted.url+'\n'+lines.join('\n').slice(0,1650),allowedMentions:{parse:[]}});
+    const groups=[];
+    for(const group of ['leadership','people']){
+      const selected=tasks.filter(t=>(t.key==='people'?'people':'leadership')===group);
+      if(!selected.length)continue;
+      const channel=await ctx.crew.channels.fetch(ASSIGNED_TASK_CHANNELS[group]).catch(()=>null);
+      if(!channel?.isTextBased()||channel.guildId!==CREW_GUILD_ID)return interaction.editReply('Assigned-tasks channel unavailable: '+group);
+      const content=assignedTaskMessage(group,selected);
+      if(content.length>2000)return interaction.editReply('Combined '+group+' message exceeds Discord’s 2,000-character limit. Shorten instructions or split the batch.');
+      groups.push({group,selected,channel,content});
+    }
+    const lines=[];
+    for(const g of groups){
+      for(const t of g.selected)await saveTask(t.id,t.key,title,t.details,t.due,interaction.user.id,t.recipients);
+      const ids=[...new Set(g.selected.flatMap(t=>t.recipients.map(r=>r.id)))];
+      let posted;
+      try{posted=await g.channel.send({content:g.content,files:[DIVIDER],allowedMentions:{parse:[],users:ids}});}
+      catch(e){console.error('Assigned-task post failed:',e);lines.push(g.group+': posting failed; no DMs sent. IDs: '+g.selected.map(t=>t.id).join(', '));continue;}
+      lines.push(g.group+': '+posted.url);
+      for(const t of g.selected){
+        lines.push(POSITIONS[t.key].label+' — `'+t.id+'`');
+        for(const r of t.recipients){
+          let delivery='delivered';
+          try{await r.member.send({content:dmMessage(t.key,title,t.details,t.dueText,t.id),files:[DIVIDER],components:[buttons(t.id)],allowedMentions:{parse:[]}});}
+          catch(e){delivery='failed';}
+          await updateDelivery(t.id,r.id,delivery);
+          lines.push('<@'+r.id+'>: '+delivery);
+        }
+      }
+    }
+    return interaction.editReply({content:lines.join('\n').slice(0,2000),allowedMentions:{parse:[]}});
   }catch(e){console.error('Crew task command failed:',e);return interaction.editReply('Crew assignment failed. Check the hosting console for details; verify main-server membership, Server Members intent, storage permissions and channel access.');}
 }
 async function handleButton(interaction) {
