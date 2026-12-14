@@ -75,6 +75,23 @@ const taskCommand = new SlashCommandBuilder().setName('crew-task').setDescriptio
   .addSubcommand(s=>s.setName('recent').setDescription('Show the latest ten assignments'));
 
 let pool, initPromise;
+const databaseUrl=()=>process.env.DATABASE_URL || process.env.POSTGRES_URL || process.env.POSTGRESQL_URL;
+const fs=require('node:fs/promises');
+const { dirname, resolve }=require('node:path');
+const localFile=resolve(process.env.CREW_STORAGE_PATH || join(__dirname,'../data/crew-tasks.json'));
+let localQueue=Promise.resolve();
+function localOperation(fn,write=false){
+  const work=localQueue.then(async()=>{
+    let data;
+    try{data=JSON.parse(await fs.readFile(localFile,'utf8'));}
+    catch(e){if(e.code!=='ENOENT')throw e;data={tasks:[],recipients:[]};}
+    if(!Array.isArray(data.tasks)||!Array.isArray(data.recipients))throw new Error('Invalid Crew storage file');
+    const result=fn(data);
+    if(write){await fs.mkdir(dirname(localFile),{recursive:true});const temp=localFile+'.'+randomUUID()+'.tmp';try{await fs.writeFile(temp,JSON.stringify(data),{mode:0o600});await fs.rename(temp,localFile);}finally{await fs.unlink(temp).catch(()=>{});}}
+    return result;
+  });
+  localQueue=work.catch(()=>{});return work;
+}
 function storage() {
   const url=process.env.DATABASE_URL || process.env.POSTGRES_URL || process.env.POSTGRESQL_URL;
   if (!url) throw new Error('Crew storage is unavailable: configure the existing PostgreSQL connection.');
@@ -82,6 +99,7 @@ function storage() {
   return pool;
 }
 async function init() {
+  if(!databaseUrl()){await localOperation(()=>null,true);return;}
   if (!initPromise) initPromise=storage().query(`
     CREATE TABLE IF NOT EXISTS delta_crew_tasks (
       id UUID PRIMARY KEY, position TEXT NOT NULL, title TEXT NOT NULL, details TEXT NOT NULL,
@@ -94,6 +112,33 @@ async function init() {
     );
   `).catch(e=>{initPromise=null;throw e;});
   await initPromise;
+}
+
+async function recentTasks(){
+  if(!databaseUrl())return localOperation(d=>d.tasks.slice().reverse().slice(0,10));
+  return (await storage().query('SELECT id,title,position FROM delta_crew_tasks ORDER BY created_at DESC LIMIT 10')).rows;
+}
+async function taskStatus(id){
+  if(!databaseUrl())return localOperation(d=>{const t=d.tasks.find(t=>t.id===id);return t?d.recipients.filter(r=>r.task_id===id).map(r=>({...r,title:t.title})):[];});
+  return (await storage().query('SELECT t.title,r.user_id,r.delivery,r.status FROM delta_crew_tasks t JOIN delta_crew_task_recipients r ON r.task_id=t.id WHERE t.id=$1',[id])).rows;
+}
+async function saveTask(id,key,title,details,due,actor,recipients){
+  if(!databaseUrl())return localOperation(d=>{d.tasks.push({id,position:key,title,details,due,assigned_by:actor,created_at:new Date().toISOString()});for(const r of recipients)d.recipients.push({task_id:id,user_id:r.id,delivery:'pending',status:'pending'});},true);
+  const connection=await storage().connect();
+  try{
+    await connection.query('BEGIN');
+    await connection.query('INSERT INTO delta_crew_tasks(id,position,title,details,due,assigned_by) VALUES($1,$2,$3,$4,$5,$6)',[id,key,title,details,due,actor]);
+    for(const r of recipients)await connection.query('INSERT INTO delta_crew_task_recipients(task_id,user_id) VALUES($1,$2)',[id,r.id]);
+    await connection.query('COMMIT');
+  }catch(e){await connection.query('ROLLBACK');throw e;}finally{connection.release();}
+}
+async function updateDelivery(id,user,delivery){
+  if(!databaseUrl())return localOperation(d=>{const r=d.recipients.find(r=>r.task_id===id&&r.user_id===user);if(r){r.delivery=delivery;r.updated_at=new Date().toISOString();}},true);
+  await storage().query('UPDATE delta_crew_task_recipients SET delivery=$3,updated_at=NOW() WHERE task_id=$1 AND user_id=$2',[id,user,delivery]);
+}
+async function updateStatus(id,user,status){
+  if(!databaseUrl())return localOperation(d=>{const r=d.recipients.find(r=>r.task_id===id&&r.user_id===user&&r.status!=='complete'&&r.delivery==='delivered');if(!r)return false;r.status=status;r.updated_at=new Date().toISOString();return true;},true);
+  const q=await storage().query("UPDATE delta_crew_task_recipients SET status=$3,updated_at=NOW() WHERE task_id=$1 AND user_id=$2 AND status<>'complete' AND delivery='delivered' RETURNING user_id",[id,user,status]);return Boolean(q.rowCount);
 }
 async function context(interaction) {
   if (!interaction.inGuild() || interaction.guildId!==CREW_GUILD_ID || !FOUNDERS.has(interaction.user.id)) return null;
@@ -140,13 +185,13 @@ async function handleTask(interaction) {
     await init();
     const action=interaction.options.getSubcommand();
     if(action==='recent'){
-      const q=await storage().query('SELECT id,title,position FROM delta_crew_tasks ORDER BY created_at DESC LIMIT 10');
+      const q={rows:await recentTasks()};
       return interaction.editReply({content:q.rows.map(t=>'**'+t.title.slice(0,80)+'** · '+t.position+'\n`'+t.id+'`').join('\n')||'No assignments yet.',allowedMentions:{parse:[]}});
     }
     if(action==='status'){
       const id=interaction.options.getString('id',true).trim();
       if(!validId(id))return interaction.editReply('Invalid assignment ID.');
-      const q=await storage().query('SELECT t.title,r.user_id,r.delivery,r.status FROM delta_crew_tasks t JOIN delta_crew_task_recipients r ON r.task_id=t.id WHERE t.id=$1',[id]);
+      const q={rows:await taskStatus(id)};
       return interaction.editReply({content:q.rows.length?'**'+q.rows[0].title+'**\n'+q.rows.map(r=>'<@'+r.user_id+'> — '+r.delivery+' / '+r.status).join('\n'):'Assignment not found.',allowedMentions:{parse:[]}});
     }
     const key=interaction.options.getString('position',true);
@@ -161,13 +206,7 @@ async function handleTask(interaction) {
     const ids=recipients.map(r=>r.id);
     const content=assignedTaskMessage(key,title,details,dueText,ids);
     if(content.length>2000||dmMessage(key,title,details,dueText,id).length>2000)return interaction.editReply('Assignment is too long for Discord. Shorten the title or instructions.');
-    const db=storage(), connection=await db.connect();
-    try {
-      await connection.query('BEGIN');
-      await connection.query('INSERT INTO delta_crew_tasks(id,position,title,details,due,assigned_by) VALUES($1,$2,$3,$4,$5,$6)',[id,key,title,details,due,interaction.user.id]);
-      for(const r of recipients)await connection.query('INSERT INTO delta_crew_task_recipients(task_id,user_id) VALUES($1,$2)',[id,r.id]);
-      await connection.query('COMMIT');
-    }catch(e){await connection.query('ROLLBACK');throw e;}finally{connection.release();}
+    await saveTask(id,key,title,details,due,interaction.user.id,recipients);
     let posted;
     try {posted=await assignedChannel.send({content,files:[DIVIDER],allowedMentions:{parse:[],users:ids}});}
     catch(e){console.error('Assigned-task post failed:',e);return interaction.editReply('Assignment recorded but assigned-task posting failed; no DMs sent. ID: '+id);}
@@ -176,11 +215,11 @@ async function handleTask(interaction) {
       let delivery='delivered';
       try {await r.member.send({content:dmMessage(key,title,details,dueText,id),files:[DIVIDER],components:[buttons(id)],allowedMentions:{parse:[]}});}
       catch(e){delivery='failed';}
-      await db.query('UPDATE delta_crew_task_recipients SET delivery=$3,updated_at=NOW() WHERE task_id=$1 AND user_id=$2',[id,r.id,delivery]);
+      await updateDelivery(id,r.id,delivery);
       lines.push('<@'+r.id+'>: '+delivery);
     }
     return interaction.editReply({content:'Assignment ID: `'+id+'`\nAssigned tasks: '+posted.url+'\n'+lines.join('\n').slice(0,1650),allowedMentions:{parse:[]}});
-  }catch(e){console.error('Crew task command failed:',e);return interaction.editReply('Crew assignment operation failed. Check the bot and database configuration.');}
+  }catch(e){console.error('Crew task command failed:',e);return interaction.editReply('Crew assignment failed. Check the hosting console for details; verify main-server membership, Server Members intent, storage permissions and channel access.');}
 }
 async function handleButton(interaction) {
   await interaction.deferReply({ephemeral:interaction.inGuild()});
@@ -189,8 +228,7 @@ async function handleButton(interaction) {
     if(!validId(id)||!['complete','loa'].includes(action))return interaction.editReply('Invalid assignment.');
     await init();
     const status=action==='complete'?'complete':'loa_requested';
-    const q=await storage().query('UPDATE delta_crew_task_recipients SET status=$3,updated_at=NOW() WHERE task_id=$1 AND user_id=$2 AND status<>\'complete\' AND delivery=\'delivered\' RETURNING user_id',[id,interaction.user.id,status]);
-    if(!q.rowCount)return interaction.editReply('This assignment is not yours, has not been delivered, or is already completed.');
+    if(!await updateStatus(id,interaction.user.id,status))return interaction.editReply('This assignment is not yours, has not been delivered, or is already completed.');
     if(action==='complete')await interaction.message.edit({components:[buttons(id,true)]}).catch(()=>{});
     return interaction.editReply(action==='complete'?'Task marked complete.':'LOA request recorded for this task. This is not LOA approval; contact GRAH or Cookie.');
   }catch(e){console.error('Crew task button failed:',e);return interaction.editReply('Unable to update assignment status. Try again or contact Ownership.');}
