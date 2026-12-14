@@ -13,7 +13,7 @@ const POSITIONS = Object.freeze({
   founders: { label: 'Founders', mainRole: FOUNDER_ROLE_ID, members: [...FOUNDERS] },
   ceo: { label: 'Chief Executive Officer', mainRole: '1539005018240319581', members: ['1219781825862565941'] },
   coo: { label: 'Chief of Operations', mainRole: '1539005018894508044', members: ['1449007681942720557'] },
-  inflight: { label: 'SVP, Inflight Services', mainRole: '1539005027748945971', members: ['1545923046571769942'] },
+  inflight: { label: 'SVP, Inflight Services', mainRole: '1539005027748945971', members: [] },
   flight: { label: 'SVP, Flight Operations & System Chief Pilot', mainRole: '1539005026637193247', members: ['1228796148777488485'] },
   people: { label: 'Chief People Officer', mainRole: '1539005022648402062', members: ['1140366311000641536'] },
   ground: { label: 'SVP, Ground Operations', mainRole: '1539005029057437738', members: ['1502331286285717655'] },
@@ -300,7 +300,7 @@ async function handleTask(interaction) {
     if(action==='edit')return await editTask(interaction,ctx);
     if(action==='recent'){
       const q={rows:await recentTasks()};
-      return interaction.editReply({content:q.rows.map(t=>'**'+t.title.slice(0,80)+'** · '+t.position+(t.posted_at?' · <t:'+Math.floor(Date.parse(t.posted_at)/1000)+':F>':'')+'\n`'+t.id+'`').join('\n')||'No assignments yet.',allowedMentions:{parse:[]}});
+      return interaction.editReply({content:q.rows.map(t=>'**'+t.title.slice(0,80)+'** · '+t.position+(t.posted_at?' · <t:'+Math.floor(Date.parse(t.posted_at)/1000)+':F>':' · Not posted')+'\n`'+t.id+'`').join('\n')||'No assignments yet.',allowedMentions:{parse:[]}});
     }
     if(action==='status'){
       const id=interaction.options.getString('id',true).trim();
@@ -310,7 +310,7 @@ async function handleTask(interaction) {
     }
     const title=interaction.options.getString('title',true);
     const defaultDetails=interaction.options.getString('details',true),defaultDue=interaction.options.getString('totaldue');
-    const tasks=[],seen=new Set();
+    const tasks=[],seen=new Set(),drafts=[];
     const allMembers=await ctx.main.members.fetch();
     for(let n=1;n<=8;n++){
       const suffix=n===1?'':String(n);
@@ -321,11 +321,10 @@ async function handleTask(interaction) {
       if(seen.has(key))return interaction.editReply('Select each position only once.');
       seen.add(key);
       const recipients=await verifiedMembers(ctx.main,key,allMembers);
-      if(!recipients.length)return interaction.editReply('No current main-server role holders for '+POSITIONS[key].label+'.');
       const t={id:randomUUID(),key,title,details:details||defaultDetails,due:due||defaultDue,recipients};
       try{t.dueText=deadline(t.due);}catch(e){return interaction.editReply(POSITIONS[key].label+': '+e.message);}
       if(dmMessage(key,title,t.details,t.dueText,t.id).length>2000)return interaction.editReply('DM instructions are too long for '+POSITIONS[key].label+'.');
-      tasks.push(t);
+      if(recipients.length)tasks.push(t);else drafts.push(t);
     }
     const groups=[];
     for(const group of ['leadership','people']){
@@ -345,6 +344,11 @@ async function handleTask(interaction) {
       if(chunk.length)groups.push({group,selected:chunk,channel,content:assignedTaskMessage(group,chunk)});
     }
     const lines=[];
+    for(const t of drafts){
+      await saveTask(t.id,t.key,t.title,t.details,t.due,interaction.user.id,[]);
+      lines.push(POSITIONS[t.key].label+': vacant — saved as draft `'+t.id+'`; no DM sent.');
+      await logAssignment(interaction.client,'Assignment Saved — Vacant Position',['**Task:** '+t.title,'**Position:** '+POSITIONS[t.key].label,'**Assignment ID:** `'+t.id+'`']);
+    }
     for(const g of groups){
       for(const t of g.selected)await saveTask(t.id,t.key,title,t.details,t.due,interaction.user.id,t.recipients);
       const ids=[...new Set(g.selected.flatMap(t=>t.recipients.map(r=>r.id)))];
