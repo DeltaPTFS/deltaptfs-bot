@@ -33,7 +33,7 @@ async function loadCrewEmojis(client){
   const missing=[];
   for(const [key,name] of Object.entries(EMOJI_NAMES)){
     const emoji=emojis.find(e=>e.name===name && e.available!==false);
-    if(!emoji){missing.push(name);continue;}
+    if(!emoji){delete E[key];if(!['failed','tracking','warning','checklist'].includes(key))missing.push(name);continue;}
     E[key]=emoji.toString();
   }
   if(missing.length)throw new Error('Missing Delta Crew emojis: '+missing.join(', '));
@@ -63,8 +63,8 @@ function header(title){return '## '+E.delta+' '+title+' | '+E.sky+'\n-# '+E.blan
 const footer=()=> '\n\n-# '+E.wing+' **Keep Climbing, Delta Air Lines.**';
 function assignedTaskMessage(group,tasks){
   const hr=group==='people';
-  const rows=tasks.flatMap(t=>t.recipients.map(r=>'> '+E.name+' **<@'+r.id+'> -** ['+t.details+']\n> '+E.blank+' '+E.down+' **Complete** by ['+t.dueText+']'));
-  return header('Assigned Tasks')+
+  const rows=tasks.flatMap(t=>t.recipients.map(r=>'> '+E.name+' **<@'+r.id+'> — '+t.title+' -** ['+t.details+']\n> '+E.blank+' '+E.down+' **Complete** by ['+t.dueText+']'));
+  return header('Assigned Tasks — '+(new Set(tasks.map(t=>t.title)).size===1?tasks[0].title:'Multiple Assignments'))+
     '> '+E.blue+' **Hello Delta '+(hr?'Human Resources':'Leadership')+'!** Delta Air Lines Leadership has **assigned tasks** below for **completion.**\n\n'+
     '> '+E.red+' **Please view** all **relevant information** relating to your **assigned task.** If you have **any questions,** please ping the **appropriate** Leadership member. Failure to complete any **assigned tasks** can and **will** result in action **determined** by **'+(hr?'Delta Leadership':'Delta Board of Directors')+'.**\n\n'+
     rows.join('\n')+footer();
@@ -82,14 +82,17 @@ const taskCommand = new SlashCommandBuilder().setName('crew-task').setDescriptio
   .addSubcommand(s=>{
     s.setName('assign').setDescription('Assign tasks to up to eight leadership positions in one command')
       .addStringOption(positionOption)
-      .addStringOption(o=>o.setName('title').setDescription('Assignment title for private DMs').setMaxLength(150).setRequired(true))
+      .addStringOption(o=>o.setName('title').setDescription('Assignment title for channel posts and DMs').setMaxLength(150).setRequired(true))
       .addStringOption(o=>o.setName('details').setDescription('Instructions for first position; default for others').setMaxLength(800).setRequired(true))
-      .addStringOption(o=>o.setName('due').setDescription('Default deadline: Discord timestamp, Unix seconds or ISO date').setMaxLength(100));
-    for(let n=2;n<=8;n++){
+      .addStringOption(o=>o.setName('due').setDescription('Individual deadline for first position (overrides totaldue)').setMaxLength(100))
+      .addStringOption(o=>o.setName('totaldue').setDescription('Shared deadline for every position unless individually overridden').setMaxLength(100));
+    for(let n=2;n<=7;n++){
       s.addStringOption(o=>o.setName('position'+n).setDescription('Additional leadership position '+n).addChoices(...choices))
        .addStringOption(o=>o.setName('details'+n).setDescription('Optional separate instructions for position '+n).setMaxLength(800))
        .addStringOption(o=>o.setName('due'+n).setDescription('Optional separate deadline for position '+n).setMaxLength(100));
     }
+    s.addStringOption(o=>o.setName('position8').setDescription('Additional leadership position 8').addChoices(...choices))
+     .addStringOption(o=>o.setName('details8').setDescription('Optional separate instructions for position 8; uses totaldue').setMaxLength(800));
     return s;
   })
   .addSubcommand(s=>s.setName('edit').setDescription('Edit an assignment using the original post date and time')
@@ -180,11 +183,11 @@ async function context(interaction) {
   if (!actor.roles.cache.has(FOUNDER_ROLE_ID)) return null;
   return {main,crew:interaction.guild};
 }
-async function verifiedMembers(main,position) {
+async function verifiedMembers(main,position,allMembers) {
   const p=POSITIONS[position];
   const role=await main.roles.fetch(p.mainRole);
   if (!role) throw new Error('Configured main-server role not found: '+p.label);
-  const members=await main.members.fetch();
+  const members=allMembers||await main.members.fetch();
   return [...members.values()].filter(m=>!m.user.bot && m.roles.cache.has(p.mainRole)).map(member=>({id:member.id,member}));
 }
 async function handleRole(interaction) {
@@ -291,9 +294,9 @@ async function handleTask(interaction) {
   try {
     const ctx=await context(interaction);
     if (!ctx) return interaction.editReply('Only the two verified Delta Founders may manage assignments inside Delta Crew.');
-    await loadCrewEmojis(interaction.client);
     await init();
     const action=interaction.options.getSubcommand();
+    if(action==='assign'||action==='edit')await loadCrewEmojis(interaction.client);
     if(action==='edit')return await editTask(interaction,ctx);
     if(action==='recent'){
       const q={rows:await recentTasks()};
@@ -306,17 +309,18 @@ async function handleTask(interaction) {
       return interaction.editReply({content:q.rows.length?'**'+q.rows[0].title+'**\n'+q.rows.map(r=>'<@'+r.user_id+'> — '+r.delivery+' / '+r.status).join('\n'):'Assignment not found.',allowedMentions:{parse:[]}});
     }
     const title=interaction.options.getString('title',true);
-    const defaultDetails=interaction.options.getString('details',true),defaultDue=interaction.options.getString('due');
+    const defaultDetails=interaction.options.getString('details',true),defaultDue=interaction.options.getString('totaldue');
     const tasks=[],seen=new Set();
+    const allMembers=await ctx.main.members.fetch();
     for(let n=1;n<=8;n++){
       const suffix=n===1?'':String(n);
       const key=interaction.options.getString('position'+suffix);
       const details=interaction.options.getString('details'+suffix);
-      const due=interaction.options.getString('due'+suffix);
+      const due=n===8?null:interaction.options.getString('due'+suffix);
       if(!key){if(details||due)return interaction.editReply('Select position '+n+' before entering its details or deadline.');continue;}
       if(seen.has(key))return interaction.editReply('Select each position only once.');
       seen.add(key);
-      const recipients=await verifiedMembers(ctx.main,key);
+      const recipients=await verifiedMembers(ctx.main,key,allMembers);
       if(!recipients.length)return interaction.editReply('No current main-server role holders for '+POSITIONS[key].label+'.');
       const t={id:randomUUID(),key,title,details:details||defaultDetails,due:due||defaultDue,recipients};
       try{t.dueText=deadline(t.due);}catch(e){return interaction.editReply(POSITIONS[key].label+': '+e.message);}
@@ -329,9 +333,16 @@ async function handleTask(interaction) {
       if(!selected.length)continue;
       const channel=await ctx.crew.channels.fetch(ASSIGNED_TASK_CHANNELS[group]).catch(()=>null);
       if(!channel?.isTextBased()||channel.guildId!==CREW_GUILD_ID)return interaction.editReply('Assigned-tasks channel unavailable: '+group);
-      const content=assignedTaskMessage(group,selected);
-      if(content.length>2000)return interaction.editReply('Combined '+group+' message exceeds Discord’s 2,000-character limit. Shorten instructions or split the batch.');
-      groups.push({group,selected,channel,content});
+      let chunk=[];
+      for(const t of selected){
+        if(assignedTaskMessage(group,[t]).length>2000)return interaction.editReply('Assignment for '+POSITIONS[t.key].label+' exceeds a single Discord message; shorten its instructions.');
+        if(chunk.length&&assignedTaskMessage(group,[...chunk,t]).length>2000){
+          groups.push({group,selected:chunk,channel,content:assignedTaskMessage(group,chunk)});
+          chunk=[];
+        }
+        chunk.push(t);
+      }
+      if(chunk.length)groups.push({group,selected:chunk,channel,content:assignedTaskMessage(group,chunk)});
     }
     const lines=[];
     for(const g of groups){
@@ -362,7 +373,7 @@ async function handleTask(interaction) {
       }
     }
     return interaction.editReply({content:lines.join('\n').slice(0,2000),allowedMentions:{parse:[]}});
-  }catch(e){console.error('Crew task command failed:',e);return interaction.editReply('Crew assignment failed. Check the hosting console for details; verify main-server membership, Server Members intent, storage permissions and channel access.');}
+  }catch(e){console.error('Crew task command failed:',e);return interaction.editReply('Crew assignment failed: '+(String(e.message).startsWith('Missing Delta Crew emojis:')?e.message:'Discord or storage error'+(e.code?' (code '+e.code+')':'')+'. Check the hosting console.')+' Use /crew-task recent before retrying to check for saved tasks.');}
 }
 async function handleButton(interaction) {
   await interaction.deferReply({ephemeral:interaction.inGuild()});
