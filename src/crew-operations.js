@@ -29,7 +29,16 @@ const DIRECTORIES = Object.freeze({
 });
 const E = {delta:'<:DeltaLogo:1539449760493076500>',sky:'<:SkyTeamLogo:1539449778872651826>',blank:'<:Blank:1539450419158323220>',down:'<:DownwardShift:1539450554684801044>',blue:'<:Barrow:1539450248441897080>',red:'<:RArrow:1539450294092570734>',name:'<:Nametag:1558320897696473209>',project:'<:CreditCard:1558321136553697280>',timer:'<:Timer:1558321020660879431>',wing:'<:WingPinLogo:1539450205471252524>',on_time:'<:CheckMark:1558321790827372544>',current:'<:Tracking:1558321564137558156>',delayed:'<:XMark:1558321808589987890>'};
 const DIVIDER = join(__dirname,'../assets/crew-divider.png');
-const department = {ground:'Ground Operations',inflight:'Inflight Services',flight:'Flight Operations',people:'Human Resources'};
+const FORMATS = Object.freeze({
+  ground: {heading:'Ground Operations | Assigned Tasks', greeting:'Delta Ground Operations', instruction:'Coordinate ground crew readiness, airport procedures and departmental documentation.', label:'Ground Operations Assignment', report:'Report operational concerns and progress to the Chief of Operations.'},
+  inflight: {heading:'Inflight Services | Assigned Tasks', greeting:'Delta Inflight Services', instruction:'Review cabin crew readiness, service standards and training documentation.', label:'Inflight Services Assignment', report:'Report cabin service progress to the Chief of Operations.'},
+  flight: {heading:'Flight Operations | Assigned Tasks', greeting:'Delta Flight Operations', instruction:'Coordinate pilot readiness, flight scheduling and flight operations documentation.', label:'Flight Operations Assignment', report:'Report flight readiness and pilot training progress to the Chief of Operations.'},
+  people: {heading:'Assigned Tasks', greeting:'Delta Human Resources', instruction:'Please view all relevant information relating to your assigned task. If you have any questions, please ping the appropriate Leadership member.', label:'Human Resources Assignment', report:'Provide updates on community engagement and personnel matters to Leadership.'},
+  ceo: {heading:'Executive Leadership | Assigned Tasks', greeting:'Chief Executive Officer', instruction:'Oversee company-wide progress and supervise the Chief of Operations.', label:'Executive Directive', report:'Submit company-wide updates and major decisions to Ownership.'},
+  coo: {heading:'Operational Leadership | Assigned Tasks', greeting:'Chief of Operations', instruction:'Coordinate department heads, monitor assigned work and resolve operational concerns.', label:'Operations Directive', report:'Report departmental progress to the Chief Executive Officer.'},
+  founders: {heading:'Board of Directors | Assigned Tasks', greeting:'Delta Founders', instruction:'Review executive progress, company expansion and strategic decisions.', label:'Ownership Assignment', report:'Coordinate decisions with fellow Ownership members.'},
+  tech: {heading:'Technical Operations | Project', greeting:'Technical Operations', instruction:'Review project requirements, coordinate developers and monitor development milestones.', label:'Development Project', report:'Provide project progress and identify development blockers to Leadership.'},
+});
 function deadline(value) {
   if (!value) return 'Not specified';
   if (/^<t:\d{1,12}:[tTdDfFR]>$/.test(value)) return value;
@@ -44,11 +53,14 @@ const footer='\n\n-# '+E.wing+' **Keep Climbing, Delta Air Lines.**';
 function directoryMessage(key,title,details,due,ids,status='current'){
   const who=ids.map(id=>'<@'+id+'>').join(' ');
   if(key==='tech')return header(title)+'> '+E.blue+' **Hello Technical Operations,** a **new** project has been **posted.**\n\n> '+E.red+' **Please view** all **relevant information** relating to **'+title+'** below.\n\n> '+E.project+' **'+title+' -** '+details+'\n> '+E.blank+' '+E.down+' **Due** by '+due+'\n> '+E.timer+' **Status -** '+E[status]+'\n> '+E.name+' **Tech-Ops Members -** '+who+footer;
-  return header('Assigned Tasks')+'> '+E.blue+' **Hello Delta '+(department[key]||'Leadership')+'!** Delta Air Lines Leadership has **assigned tasks** below for **completion.**\n\n> '+E.red+' **Please view** all **relevant information** relating to your **assigned task.** If you have **any questions,** please ping the **appropriate** Leadership member. Failure to complete any **assigned tasks** can and **will** result in action **determined** by **'+(department[key]?'Delta Leadership':'Delta Board of Directors')+'.**\n\n> '+E.name+' **'+who+' -** '+title+': '+details+'\n> '+E.blank+' '+E.down+' **Complete** by '+due+footer;
+  const f=FORMATS[key];
+  return header(f.heading)+'> '+E.blue+' **Hello '+f.greeting+'!** Delta Air Lines Leadership has **assigned tasks** below for **completion.**\n\n> '+E.red+' **'+f.instruction+'** '+f.report+' Failure to complete assigned tasks may result in action determined by **'+(['ceo','coo','founders'].includes(key)?'Delta Board of Directors':'Delta Leadership')+'.**\n\n> '+E.name+' **'+who+' -** '+title+': '+details+'\n> '+E.blank+' '+E.down+' **Complete** by '+due+footer;
 }
 function dmMessage(key,title,details,due,id){
-  return header('Assigned Task')+'> '+E.blue+' **Hello '+POSITIONS[key].label+'!** You have been assigned a new task.\n\n> '+E.name+' **'+title+' -** '+details+'\n> '+E.blank+' '+E.down+' **Complete** by '+due+'\n\n> '+E.red+' For questions or assistance, contact <@1263248306264608871> or <@874702650845843466>.\n-# Assignment ID: '+id+footer;
+  const f=FORMATS[key];
+  return header(f.label)+'> '+E.blue+' **Hello '+f.greeting+'!** You have been assigned a new task.\n\n> '+E.name+' **'+title+' -** '+details+'\n> '+E.blank+' '+E.down+' **Complete** by '+due+'\n\n> '+E.red+' '+f.report+' For questions or assistance, contact <@1263248306264608871> or <@874702650845843466>.\n-# Assignment ID: '+id+footer;
 }
+
 const choices = Object.entries(POSITIONS).map(([value,p])=>({name:p.label,value}));
 const positionOption = o => o.setName('position').setDescription('Leadership position').setRequired(true).addChoices(...choices);
 const roleCommand = new SlashCommandBuilder().setName('crew-role').setDescription('Founder: inspect main-server Delta leadership roles')
@@ -185,4 +197,4 @@ async function handleButton(interaction) {
     return interaction.editReply(action==='complete'?'Task marked complete.':'LOA request recorded for this task. This is not LOA approval; contact GRAH or Cookie.');
   }catch(e){console.error('Crew task button failed:',e);return interaction.editReply('Unable to update assignment status. Try again or contact Ownership.');}
 }
-module.exports={CREW_GUILD_ID,POSITIONS,roleCommand,taskCommand,handleRole,handleTask,handleButton};
+module.exports={CREW_GUILD_ID,POSITIONS,FORMATS,directoryMessage,dmMessage,roleCommand,taskCommand,handleRole,handleTask,handleButton};
