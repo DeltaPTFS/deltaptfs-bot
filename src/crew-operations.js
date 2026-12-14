@@ -1,8 +1,9 @@
 const {
-  SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle,
+  SlashCommandBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle,
   PermissionFlagsBits,
 } = require('discord.js');
 const { randomUUID } = require('node:crypto');
+const { join } = require('node:path');
 
 const MAIN_GUILD_ID = '1538738611988467782';
 const CREW_GUILD_ID = '1539439175949095046';
@@ -18,6 +19,36 @@ const POSITIONS = Object.freeze({
   ground: { label: 'SVP, Ground Operations', mainRole: '1539005029057437738', members: ['1502331286285717655'] },
   tech: { label: 'Chairman Delta Tech-Ops', mainRole: '1539011451954401290', members: ['1008694060799766560'] },
 });
+const DIRECTORIES = Object.freeze({
+  ground: '1556148359046365315',
+  inflight: '1556148600474566727',
+  flight: '1556148751171588147',
+  people: '1556149048023711764',
+  tech: '1556149634798325862',
+  leadership: '1556149957227184218',
+});
+const E = {delta:'<:DeltaLogo:1539449760493076500>',sky:'<:SkyTeamLogo:1539449778872651826>',blank:'<:Blank:1539450419158323220>',down:'<:DownwardShift:1539450554684801044>',blue:'<:Barrow:1539450248441897080>',red:'<:RArrow:1539450294092570734>',name:'<:Nametag:1558320897696473209>',project:'<:CreditCard:1558321136553697280>',timer:'<:Timer:1558321020660879431>',wing:'<:WingPinLogo:1539450205471252524>',on_time:'<:CheckMark:1558321790827372544>',current:'<:Tracking:1558321564137558156>',delayed:'<:XMark:1558321808589987890>'};
+const DIVIDER = join(__dirname,'../assets/crew-divider.png');
+const department = {ground:'Ground Operations',inflight:'Inflight Services',flight:'Flight Operations',people:'Human Resources'};
+function deadline(value) {
+  if (!value) return 'Not specified';
+  if (/^<t:\d{1,12}:[tTdDfFR]>$/.test(value)) return value;
+  if (/^\d{10}$/.test(value)) return '<t:'+value+':F>';
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) throw new Error('Use a Discord timestamp or ISO date with timezone.');
+  const n=Date.parse(value);
+  if (!Number.isFinite(n)) throw new Error('Invalid deadline.');
+  return '<t:'+Math.floor(n/1000)+':F>';
+}
+function header(title){return '## '+E.delta+' '+title+' | '+E.sky+'\n-# '+E.blank+E.down+' 1021 N Outer Loop Rd, East Point, GA, 30344.\n\n';}
+const footer='\n\n-# '+E.wing+' **Keep Climbing, Delta Air Lines.**';
+function directoryMessage(key,title,details,due,ids,status='current'){
+  const who=ids.map(id=>'<@'+id+'>').join(' ');
+  if(key==='tech')return header(title)+'> '+E.blue+' **Hello Technical Operations,** a **new** project has been **posted.**\n\n> '+E.red+' **Please view** all **relevant information** relating to **'+title+'** below.\n\n> '+E.project+' **'+title+' -** '+details+'\n> '+E.blank+' '+E.down+' **Due** by '+due+'\n> '+E.timer+' **Status -** '+E[status]+'\n> '+E.name+' **Tech-Ops Members -** '+who+footer;
+  return header('Assigned Tasks')+'> '+E.blue+' **Hello Delta '+(department[key]||'Leadership')+'!** Delta Air Lines Leadership has **assigned tasks** below for **completion.**\n\n> '+E.red+' **Please view** all **relevant information** relating to your **assigned task.** If you have **any questions,** please ping the **appropriate** Leadership member. Failure to complete any **assigned tasks** can and **will** result in action **determined** by **'+(department[key]?'Delta Leadership':'Delta Board of Directors')+'.**\n\n> '+E.name+' **'+who+' -** '+title+': '+details+'\n> '+E.blank+' '+E.down+' **Complete** by '+due+footer;
+}
+function dmMessage(key,title,details,due,id){
+  return header('Assigned Task')+'> '+E.blue+' **Hello '+POSITIONS[key].label+'!** You have been assigned a new task.\n\n> '+E.name+' **'+title+' -** '+details+'\n> '+E.blank+' '+E.down+' **Complete** by '+due+'\n\n> '+E.red+' For questions or assistance, contact <@1263248306264608871> or <@874702650845843466>.\n-# Assignment ID: '+id+footer;
+}
 const choices = Object.entries(POSITIONS).map(([value,p])=>({name:p.label,value}));
 const positionOption = o => o.setName('position').setDescription('Leadership position').setRequired(true).addChoices(...choices);
 const roleCommand = new SlashCommandBuilder().setName('crew-role').setDescription('Founder: inspect main-server Delta leadership roles')
@@ -26,8 +57,9 @@ const taskCommand = new SlashCommandBuilder().setName('crew-task').setDescriptio
   .addSubcommand(s=>s.setName('assign').setDescription('Send an assignment to the verified holders of a position')
     .addStringOption(positionOption)
     .addStringOption(o=>o.setName('title').setDescription('Assignment title').setMaxLength(150).setRequired(true))
-    .addStringOption(o=>o.setName('details').setDescription('Assignment instructions').setMaxLength(1500).setRequired(true))
-    .addStringOption(o=>o.setName('due').setDescription('Deadline, including timezone if applicable').setMaxLength(100)))
+    .addStringOption(o=>o.setName('details').setDescription('Assignment instructions').setMaxLength(800).setRequired(true))
+    .addStringOption(o=>o.setName('due').setDescription('Discord timestamp, Unix seconds or ISO date with timezone').setMaxLength(100))
+    .addStringOption(o=>o.setName('project-status').setDescription('Technical Operations project status').addChoices({name:'Current',value:'current'},{name:'On time',value:'on_time'},{name:'Delayed',value:'delayed'})))
   .addSubcommand(s=>s.setName('status').setDescription('View assignment progress and delivery status')
     .addStringOption(o=>o.setName('id').setDescription('Assignment ID from the confirmation').setRequired(true)))
   .addSubcommand(s=>s.setName('recent').setDescription('Show the latest ten assignments'));
@@ -111,6 +143,14 @@ async function handleTask(interaction) {
     const recipients=await verifiedMembers(ctx.main,key);
     if (!recipients.length) return interaction.editReply('No current members hold this role in the main Delta server.');
     const id=randomUUID(),title=interaction.options.getString('title',true),details=interaction.options.getString('details',true),due=interaction.options.getString('due');
+    let dueText;
+    try {dueText=deadline(due);}catch(e){return interaction.editReply(e.message);}
+    const channelId=DIRECTORIES[key]||DIRECTORIES.leadership;
+    const directory=await ctx.crew.channels.fetch(channelId).catch(()=>null);
+    if(!directory?.isTextBased()||directory.guildId!==CREW_GUILD_ID)return interaction.editReply('Configured directory channel is missing or inaccessible in Delta Crew.');
+    const ids=recipients.map(r=>r.id);
+    const content=directoryMessage(key,title,details,dueText,ids,interaction.options.getString('project-status')||'current');
+    if(content.length>2000||dmMessage(key,title,details,dueText,id).length>2000)return interaction.editReply('Assignment is too long for Discord. Shorten the title or instructions.');
     const db=storage(), connection=await db.connect();
     try {
       await connection.query('BEGIN');
@@ -118,18 +158,18 @@ async function handleTask(interaction) {
       for(const r of recipients)await connection.query('INSERT INTO delta_crew_task_recipients(task_id,user_id) VALUES($1,$2)',[id,r.id]);
       await connection.query('COMMIT');
     }catch(e){await connection.query('ROLLBACK');throw e;}finally{connection.release();}
+    let posted;
+    try {posted=await directory.send({content,files:[DIVIDER],allowedMentions:{parse:[],users:ids}});}
+    catch(e){console.error('Directory post failed:',e);return interaction.editReply('Assignment recorded but directory posting failed; no DMs sent. ID: '+id);}
     const lines=[];
     for (const r of recipients) {
       let delivery='delivered';
-      const embed=new EmbedBuilder().setColor(0xC8102E).setTitle('Delta Crew | '+title).setDescription(details)
-        .addFields({name:'Assigned to',value:POSITIONS[key].label},{name:'Deadline',value:due||'Not specified'},{name:'Questions or unable to complete?',value:'Contact <@1263248306264608871> or <@874702650845843466>.'})
-        .setFooter({text:'Delta Crew • Keep Climbing | '+id});
-      try {await r.member.send({embeds:[embed],components:[buttons(id)],allowedMentions:{parse:[]}});}
+      try {await r.member.send({content:dmMessage(key,title,details,dueText,id),files:[DIVIDER],components:[buttons(id)],allowedMentions:{parse:[]}});}
       catch(e){delivery='failed';}
       await db.query('UPDATE delta_crew_task_recipients SET delivery=$3,updated_at=NOW() WHERE task_id=$1 AND user_id=$2',[id,r.id,delivery]);
       lines.push('<@'+r.id+'>: '+delivery);
     }
-    return interaction.editReply({content:'Assignment ID: `'+id+'`\n'+lines.join('\n').slice(0,1850),allowedMentions:{parse:[]}});
+    return interaction.editReply({content:'Assignment ID: `'+id+'`\nDirectory: '+posted.url+'\n'+lines.join('\n').slice(0,1650),allowedMentions:{parse:[]}});
   }catch(e){console.error('Crew task command failed:',e);return interaction.editReply('Crew assignment operation failed. Check the bot and database configuration.');}
 }
 async function handleButton(interaction) {
