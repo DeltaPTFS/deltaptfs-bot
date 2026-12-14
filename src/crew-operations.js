@@ -23,7 +23,22 @@ const ASSIGNED_TASK_CHANNELS = Object.freeze({
   people: '1556149106320343130',
   leadership: '1556150212022632658',
 });
-const E = {delta:'<:DeltaLogo:1539449760493076500>',sky:'<:SkyTeamLogo:1539449778872651826>',blank:'<:Blank:1539450419158323220>',down:'<:DownwardShift:1539450554684801044>',blue:'<:Barrow:1539450248441897080>',red:'<:RArrow:1539450294092570734>',name:'<:Nametag:1558320897696473209>',project:'<:CreditCard:1558321136553697280>',timer:'<:Timer:1558321020660879431>',wing:'<:WingPinLogo:1539450205471252524>',on_time:'<:CheckMark:1558321790827372544>',current:'<:Tracking:1558321564137558156>',delayed:'<:XMark:1558321808589987890>'};
+// Resolve emoji IDs from Delta Crew itself, never from the main guild.
+const EMOJI_NAMES={delta:'DeltaLogo',sky:'SkyTeamLogo',blank:'Blank',down:'DownwardShift',blue:'Barrow',red:'RArrow',name:'Nametag',wing:'WingPinLogo',complete:'CheckMark',loa:'Timer',failed:'XMark',tracking:'Tracking',warning:'Warning',checklist:'Checklist'};
+const E={};
+let crewEmojiCache;
+async function loadCrewEmojis(client){
+  const guild=await client.guilds.fetch(CREW_GUILD_ID);
+  const emojis=await guild.emojis.fetch();
+  const missing=[];
+  for(const [key,name] of Object.entries(EMOJI_NAMES)){
+    const emoji=emojis.find(e=>e.name===name && e.available!==false);
+    if(!emoji){missing.push(name);continue;}
+    E[key]=emoji.toString();
+  }
+  if(missing.length)throw new Error('Missing Delta Crew emojis: '+missing.join(', '));
+  crewEmojiCache=emojis;
+}
 const DIVIDER = join(__dirname,'../assets/crew-divider.png');
 const FORMATS = Object.freeze({
   ground: {heading:'Ground Operations | Assigned Tasks', greeting:'Delta Ground Operations', instruction:'Coordinate ground crew readiness, airport procedures and departmental documentation.', label:'Ground Operations Assignment', report:'Report operational concerns and progress to the Chief of Operations.'},
@@ -180,8 +195,8 @@ async function handleRole(interaction) {
 const validId=id=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
 function buttons(id,complete=false) {
   return new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId('crew-task:complete:'+id).setLabel('Task Complete').setEmoji('✅').setStyle(ButtonStyle.Success).setDisabled(complete),
-    new ButtonBuilder().setCustomId('crew-task:loa:'+id).setLabel('LOA Status').setEmoji('🕒').setStyle(ButtonStyle.Secondary).setDisabled(complete)
+    new ButtonBuilder().setCustomId('crew-task:complete:'+id).setLabel('Task Complete').setEmoji(crewEmojiCache.find(e=>e.name==='CheckMark').id).setStyle(ButtonStyle.Success).setDisabled(complete),
+    new ButtonBuilder().setCustomId('crew-task:loa:'+id).setLabel('LOA Status').setEmoji(crewEmojiCache.find(e=>e.name==='Timer').id).setStyle(ButtonStyle.Secondary).setDisabled(complete)
   );
 }
 const ASSIGNMENT_LOG_CHANNEL_ID='1558607640123408504';
@@ -199,6 +214,7 @@ async function handleTask(interaction) {
   try {
     const ctx=await context(interaction);
     if (!ctx) return interaction.editReply('Only the two verified Delta Founders may manage assignments inside Delta Crew.');
+    await loadCrewEmojis(interaction.client);
     await init();
     const action=interaction.options.getSubcommand();
     if(action==='recent'){
@@ -274,6 +290,7 @@ async function handleButton(interaction) {
   try {
     const [,action,id]=interaction.customId.split(':');
     if(!validId(id)||!['complete','loa'].includes(action))return interaction.editReply('Invalid assignment.');
+    await loadCrewEmojis(interaction.client);
     await init();
     const status=action==='complete'?'complete':'loa_requested';
     if(!await updateStatus(id,interaction.user.id,status))return interaction.editReply('This assignment is not yours, has not been delivered, or is already completed.');
