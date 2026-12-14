@@ -64,7 +64,7 @@ const footer=()=> '\n\n-# '+E.wing+' **Keep Climbing, Delta Air Lines.**';
 function assignedTaskMessage(group,tasks){
   const hr=group==='people';
   const rows=tasks.flatMap(t=>t.recipients.map(r=>'> '+E.name+' **<@'+r.id+'> — '+t.title+' -** ['+t.details+']\n> '+E.blank+' '+E.down+' **Complete** by ['+t.dueText+']'));
-  return header('Assigned Tasks — '+(new Set(tasks.map(t=>t.title)).size===1?tasks[0].title:'Multiple Assignments'))+
+  return header('Assigned Tasks')+
     '> '+E.blue+' **Hello Delta '+(hr?'Human Resources':'Leadership')+'!** Delta Air Lines Leadership has **assigned tasks** below for **completion.**\n\n'+
     '> '+E.red+' **Please view** all **relevant information** relating to your **assigned task.** If you have **any questions,** please ping the **appropriate** Leadership member. Failure to complete any **assigned tasks** can and **will** result in action **determined** by **'+(hr?'Delta Leadership':'Delta Board of Directors')+'.**\n\n'+
     rows.join('\n')+footer();
@@ -84,17 +84,19 @@ const taskCommand = new SlashCommandBuilder().setName('crew-task').setDescriptio
       .addStringOption(positionOption)
       .addStringOption(o=>o.setName('title').setDescription('Assignment title for channel posts and DMs').setMaxLength(150).setRequired(true))
       .addStringOption(o=>o.setName('details').setDescription('Instructions for first position; default for others').setMaxLength(800).setRequired(true))
-      .addStringOption(o=>o.setName('due').setDescription('Individual deadline for first position (overrides totaldue)').setMaxLength(100))
       .addStringOption(o=>o.setName('totaldue').setDescription('Shared deadline for every position unless individually overridden').setMaxLength(100));
-    for(let n=2;n<=7;n++){
+    for(let n=2;n<=8;n++){
       s.addStringOption(o=>o.setName('position'+n).setDescription('Additional leadership position '+n).addChoices(...choices))
-       .addStringOption(o=>o.setName('details'+n).setDescription('Optional separate instructions for position '+n).setMaxLength(800))
-       .addStringOption(o=>o.setName('due'+n).setDescription('Optional separate deadline for position '+n).setMaxLength(100));
+       .addStringOption(o=>o.setName('title'+n).setDescription('Individual title for position '+n).setMaxLength(150))
+       .addStringOption(o=>o.setName('details'+n).setDescription('Separate instructions for position '+n).setMaxLength(800));
     }
-    s.addStringOption(o=>o.setName('position8').setDescription('Additional leadership position 8').addChoices(...choices))
-     .addStringOption(o=>o.setName('details8').setDescription('Optional separate instructions for position 8; uses totaldue').setMaxLength(800));
     return s;
   })
+  .addSubcommand(s=>s.setName('assign-single').setDescription('Assign one position with its own deadline')
+    .addStringOption(positionOption)
+    .addStringOption(o=>o.setName('title').setDescription('Individual assignment title').setMaxLength(150).setRequired(true))
+    .addStringOption(o=>o.setName('details').setDescription('Assignment instructions').setMaxLength(800).setRequired(true))
+    .addStringOption(o=>o.setName('due').setDescription('Individual deadline').setMaxLength(100)))
   .addSubcommand(s=>s.setName('edit').setDescription('Edit an assignment using the original post date and time')
     .addStringOption(o=>o.setName('sent').setDescription('Original post time: ISO date with offset or Discord timestamp').setRequired(true).setMaxLength(100))
     .addStringOption(positionOption)
@@ -296,7 +298,7 @@ async function handleTask(interaction) {
     if (!ctx) return interaction.editReply('Only the two verified Delta Founders may manage assignments inside Delta Crew.');
     await init();
     const action=interaction.options.getSubcommand();
-    if(action==='assign'||action==='edit')await loadCrewEmojis(interaction.client);
+    if(action==='assign'||action==='assign-single'||action==='edit')await loadCrewEmojis(interaction.client);
     if(action==='edit')return await editTask(interaction,ctx);
     if(action==='recent'){
       const q={rows:await recentTasks()};
@@ -309,21 +311,23 @@ async function handleTask(interaction) {
       return interaction.editReply({content:q.rows.length?'**'+q.rows[0].title+'**\n'+q.rows.map(r=>'<@'+r.user_id+'> — '+r.delivery+' / '+r.status).join('\n'):'Assignment not found.',allowedMentions:{parse:[]}});
     }
     const title=interaction.options.getString('title',true);
-    const defaultDetails=interaction.options.getString('details',true),defaultDue=interaction.options.getString('totaldue');
+    const defaultDetails=interaction.options.getString('details',true),defaultDue=interaction.options.getString(action==='assign-single'?'due':'totaldue');
     const tasks=[],seen=new Set(),drafts=[];
     const allMembers=await ctx.main.members.fetch();
-    for(let n=1;n<=8;n++){
+    for(let n=1;n<=(action==='assign-single'?1:8);n++){
       const suffix=n===1?'':String(n);
       const key=interaction.options.getString('position'+suffix);
       const details=interaction.options.getString('details'+suffix);
-      const due=n===8?null:interaction.options.getString('due'+suffix);
-      if(!key){if(details||due)return interaction.editReply('Select position '+n+' before entering its details or deadline.');continue;}
+      const individualTitle=n===1?title:interaction.options.getString('title'+suffix);
+      const due=defaultDue;
+      if(!key){if(details||individualTitle)return interaction.editReply('Select position '+n+' before entering its details or deadline.');continue;}
       if(seen.has(key))return interaction.editReply('Select each position only once.');
       seen.add(key);
       const recipients=await verifiedMembers(ctx.main,key,allMembers);
-      const t={id:randomUUID(),key,title,details:details||defaultDetails,due:due||defaultDue,recipients};
+      if(!individualTitle||!details)return interaction.editReply('Provide a title and details for '+POSITIONS[key].label+'.');
+      const t={id:randomUUID(),key,title:individualTitle,details,due,recipients};
       try{t.dueText=deadline(t.due);}catch(e){return interaction.editReply(POSITIONS[key].label+': '+e.message);}
-      if(dmMessage(key,title,t.details,t.dueText,t.id).length>2000)return interaction.editReply('DM instructions are too long for '+POSITIONS[key].label+'.');
+      if(dmMessage(key,t.title,t.details,t.dueText,t.id).length>2000)return interaction.editReply('DM instructions are too long for '+POSITIONS[key].label+'.');
       if(recipients.length)tasks.push(t);else drafts.push(t);
     }
     const groups=[];
@@ -350,7 +354,7 @@ async function handleTask(interaction) {
       await logAssignment(interaction.client,'Assignment Saved — Vacant Position',['**Task:** '+t.title,'**Position:** '+POSITIONS[t.key].label,'**Assignment ID:** `'+t.id+'`']);
     }
     for(const g of groups){
-      for(const t of g.selected)await saveTask(t.id,t.key,title,t.details,t.due,interaction.user.id,t.recipients);
+      for(const t of g.selected)await saveTask(t.id,t.key,t.title,t.details,t.due,interaction.user.id,t.recipients);
       const ids=[...new Set(g.selected.flatMap(t=>t.recipients.map(r=>r.id)))];
       let posted;
       try{posted=await g.channel.send({content:g.content,files:[DIVIDER],allowedMentions:{parse:[],users:ids}});}
@@ -366,7 +370,7 @@ async function handleTask(interaction) {
         ]))lines.push('Warning: assignment creation log could not be delivered.');
         for(const r of t.recipients){
           let delivery='delivered';
-          try{const dm=await r.member.send({content:dmMessage(t.key,title,t.details,t.dueText,t.id),files:[DIVIDER],components:[buttons(t.id)],allowedMentions:{parse:[]}});await recordDM(t.id,r.id,dm);}
+          try{const dm=await r.member.send({content:dmMessage(t.key,t.title,t.details,t.dueText,t.id),files:[DIVIDER],components:[buttons(t.id)],allowedMentions:{parse:[]}});await recordDM(t.id,r.id,dm);}
           catch(e){delivery='failed';}
           await updateDelivery(t.id,r.id,delivery);
           lines.push('<@'+r.id+'>: '+delivery);
