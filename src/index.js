@@ -736,13 +736,16 @@ client.once(Events.ClientReady, async (readyClient) => {
     console.warn('DATABASE_URL is not configured; authentication commands are disabled.');
   }
   try {
-    await readyClient.application.commands.set([
-      setupCommand.toJSON(), skyMilesSignupCommand.toJSON(), skyMilesLedgerCommand.toJSON(), amexCommand.toJSON(), versionCommand.toJSON(), infoCommand.toJSON(),
-      updateCommand.toJSON(), getRoleCommand.toJSON(), authenticateCommand.toJSON(), unlinkCommand.toJSON(),
-      authenticationConfigCommand.toJSON(), authenticationPanelCommand.toJSON(), createButtonCommand.toJSON(),
-      reactionRoleCommand.toJSON(), timeoutCommand.toJSON(), kickCommand.toJSON(), banCommand.toJSON(),
-      deleteCommand.toJSON(), newsletterCommand.toJSON(), webNewsCommand.toJSON(), flightHostCommand.toJSON(), rosterCommand.toJSON(), flightFormatCommand.toJSON(), crewOperations.roleCommand.toJSON(), crewOperations.taskCommand.toJSON(),
-    ]);
+    // Delta Crew owns only its assignment and roster commands.
+    const crewGuild = await readyClient.guilds.fetch(crewOperations.CREW_GUILD_ID);
+    await crewGuild.commands.set([crewOperations.roleCommand.toJSON(), crewOperations.taskCommand.toJSON()]);
+    await readyClient.application.commands.set([]);
+    for (const guild of readyClient.guilds.cache.values()) {
+      if (guild.id !== crewOperations.CREW_GUILD_ID) {
+        try { await guild.commands.set([]); }
+        catch (error) { console.error('Could not clear legacy commands in guild '+guild.id, error); }
+      }
+    }
     console.log(`Ready as ${readyClient.user.tag} (version ${botVersion}). Commands are registered.`);
   } catch (error) {
     console.error('Discord command registration failed:', error);
@@ -1819,6 +1822,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
   if (interaction.isButton() && interaction.customId.startsWith('crew-task:')) { await crewOperations.handleButton(interaction); return; }
   if (interaction.isChatInputCommand() && interaction.commandName === 'crew-role') { await crewOperations.handleRole(interaction); return; }
   if (interaction.isChatInputCommand() && interaction.commandName === 'crew-task') { await crewOperations.handleTask(interaction); return; }
+  // Ignore all legacy commands and interactive panels belonging to this application.
+  return;
   if (interaction.isButton() && interaction.customId === 'skymiles:open-website') {
     await handleWebsiteButton(interaction);
     return;
