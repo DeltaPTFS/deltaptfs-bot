@@ -60,18 +60,18 @@ function deadline(value) {
   return '<t:'+Math.floor(n/1000)+':F>';
 }
 function header(title){return '## '+E.delta+' '+title+' | '+E.sky+'\n-# '+E.blank+E.down+' 1021 N Outer Loop Rd, East Point, GA, 30344.\n\n';}
-const footer='\n\n-# '+E.wing+' **Keep Climbing, Delta Air Lines.**';
+const footer=()=> '\n\n-# '+E.wing+' **Keep Climbing, Delta Air Lines.**';
 function assignedTaskMessage(group,tasks){
   const hr=group==='people';
   const rows=tasks.flatMap(t=>t.recipients.map(r=>'> '+E.name+' **<@'+r.id+'> -** ['+t.details+']\n> '+E.blank+' '+E.down+' **Complete** by ['+t.dueText+']'));
   return header('Assigned Tasks')+
     '> '+E.blue+' **Hello Delta '+(hr?'Human Resources':'Leadership')+'!** Delta Air Lines Leadership has **assigned tasks** below for **completion.**\n\n'+
     '> '+E.red+' **Please view** all **relevant information** relating to your **assigned task.** If you have **any questions,** please ping the **appropriate** Leadership member. Failure to complete any **assigned tasks** can and **will** result in action **determined** by **'+(hr?'Delta Leadership':'Delta Board of Directors')+'.**\n\n'+
-    rows.join('\n')+footer;
+    rows.join('\n')+footer();
 }
 function dmMessage(key,title,details,due,id){
   const f=FORMATS[key];
-  return header(f.label)+'> '+E.blue+' **Hello '+f.greeting+'!** You have been assigned a new task.\n\n> '+E.name+' **'+title+' -** '+details+'\n> '+E.blank+' '+E.down+' **Complete** by '+due+'\n\n> '+E.red+' '+f.report+' For questions or assistance, contact <@1263248306264608871> or <@874702650845843466>.\n-# Assignment ID: '+id+footer;
+  return header(f.label)+'> '+E.blue+' **Hello '+f.greeting+'!** You have been assigned a new task.\n\n> '+E.name+' **'+title+' -** '+details+'\n> '+E.blank+' '+E.down+' **Complete** by '+due+'\n\n> '+E.red+' '+f.report+' For questions or assistance, contact <@1263248306264608871> or <@874702650845843466>.\n-# Assignment ID: '+id+footer();
 }
 
 const choices = Object.entries(POSITIONS).map(([value,p])=>({name:p.label,value}));
@@ -92,6 +92,12 @@ const taskCommand = new SlashCommandBuilder().setName('crew-task').setDescriptio
     }
     return s;
   })
+  .addSubcommand(s=>s.setName('edit').setDescription('Edit an assignment using the original post date and time')
+    .addStringOption(o=>o.setName('sent').setDescription('Original post time: ISO date with offset or Discord timestamp').setRequired(true).setMaxLength(100))
+    .addStringOption(positionOption)
+    .addStringOption(o=>o.setName('details').setDescription('Replacement task instructions').setMaxLength(800))
+    .addStringOption(o=>o.setName('due').setDescription('Replacement deadline: Discord timestamp or ISO date').setMaxLength(100))
+    .addStringOption(o=>o.setName('title').setDescription('Replacement DM title').setMaxLength(150)))
   .addSubcommand(s=>s.setName('status').setDescription('View assignment progress and delivery status')
     .addStringOption(o=>o.setName('id').setDescription('Assignment ID from the confirmation').setRequired(true)))
   .addSubcommand(s=>s.setName('recent').setDescription('Show the latest ten assignments'));
@@ -127,18 +133,23 @@ async function init() {
       id UUID PRIMARY KEY, position TEXT NOT NULL, title TEXT NOT NULL, details TEXT NOT NULL,
       due TEXT, assigned_by TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT NOW()
     );
+    ALTER TABLE delta_crew_tasks ADD COLUMN IF NOT EXISTS post_id TEXT;
+    ALTER TABLE delta_crew_tasks ADD COLUMN IF NOT EXISTS post_channel_id TEXT;
+    ALTER TABLE delta_crew_tasks ADD COLUMN IF NOT EXISTS posted_at TIMESTAMPTZ;
     CREATE TABLE IF NOT EXISTS delta_crew_task_recipients (
       task_id UUID NOT NULL REFERENCES delta_crew_tasks(id), user_id TEXT NOT NULL,
       delivery TEXT NOT NULL DEFAULT 'pending', status TEXT NOT NULL DEFAULT 'pending',
       updated_at TIMESTAMPTZ DEFAULT NOW(), PRIMARY KEY(task_id,user_id)
     );
+    ALTER TABLE delta_crew_task_recipients ADD COLUMN IF NOT EXISTS dm_id TEXT;
+    ALTER TABLE delta_crew_task_recipients ADD COLUMN IF NOT EXISTS dm_channel_id TEXT;
   `).catch(e=>{initPromise=null;throw e;});
   await initPromise;
 }
 
 async function recentTasks(){
   if(!databaseUrl())return localOperation(d=>d.tasks.slice().reverse().slice(0,10));
-  return (await storage().query('SELECT id,title,position FROM delta_crew_tasks ORDER BY created_at DESC LIMIT 10')).rows;
+  return (await storage().query('SELECT id,title,position,posted_at FROM delta_crew_tasks ORDER BY created_at DESC LIMIT 10')).rows;
 }
 async function taskStatus(id){
   if(!databaseUrl())return localOperation(d=>{const t=d.tasks.find(t=>t.id===id);return t?d.recipients.filter(r=>r.task_id===id).map(r=>({...r,title:t.title})):[];});
@@ -204,11 +215,77 @@ async function logAssignment(client,event,fields){
   try{
     const channel=await client.channels.fetch(ASSIGNMENT_LOG_CHANNEL_ID);
     if(!channel?.isTextBased()||channel.guildId!==CREW_GUILD_ID)throw new Error('Assignment log channel unavailable in Crew guild');
-    const content='## '+E.delta+' '+event+' | '+E.sky+'\n'+fields.join('\n')+'\n**Recorded:** <t:'+Math.floor(Date.now()/1000)+':F>'+footer;
+    const content='## '+E.delta+' '+event+' | '+E.sky+'\n'+fields.join('\n')+'\n**Recorded:** <t:'+Math.floor(Date.now()/1000)+':F>'+footer();
     await channel.send({content:content.slice(0,2000),allowedMentions:{parse:[]}});
     return true;
   }catch(e){console.error('Assignment logging failed:',e);return false;}
 }
+
+async function recordPost(id,post){
+  const at=new Date(post.createdTimestamp).toISOString();
+  if(!databaseUrl())return localOperation(d=>{const t=d.tasks.find(t=>t.id===id);Object.assign(t,{post_id:post.id,post_channel_id:post.channelId,posted_at:at});},true);
+  await storage().query('UPDATE delta_crew_tasks SET post_id=$2,post_channel_id=$3,posted_at=$4 WHERE id=$1',[id,post.id,post.channelId,at]);
+}
+async function recordDM(id,user,dm){
+  if(!databaseUrl())return localOperation(d=>{const r=d.recipients.find(r=>r.task_id===id&&r.user_id===user);Object.assign(r,{dm_id:dm.id,dm_channel_id:dm.channelId});},true);
+  await storage().query('UPDATE delta_crew_task_recipients SET dm_id=$3,dm_channel_id=$4 WHERE task_id=$1 AND user_id=$2',[id,user,dm.id,dm.channelId]);
+}
+async function tasksForPost(channel,id){
+  if(!databaseUrl())return localOperation(d=>d.tasks.filter(t=>t.post_channel_id===channel&&t.post_id===id).map(t=>({...t,recipients:d.recipients.filter(r=>r.task_id===t.id).map(r=>({...r,id:r.user_id}))})));
+  const db=storage(),tasks=(await db.query('SELECT * FROM delta_crew_tasks WHERE post_channel_id=$1 AND post_id=$2 ORDER BY created_at,id',[channel,id])).rows;
+  for(const t of tasks)t.recipients=(await db.query('SELECT *, user_id AS id FROM delta_crew_task_recipients WHERE task_id=$1 ORDER BY user_id',[t.id])).rows;
+  return tasks;
+}
+async function findPosts(channel,key,start,end){
+  if(!databaseUrl())return localOperation(d=>d.tasks.filter(t=>t.post_channel_id===channel&&t.position===key&&Date.parse(t.posted_at)>=start&&Date.parse(t.posted_at)<end));
+  return (await storage().query('SELECT * FROM delta_crew_tasks WHERE post_channel_id=$1 AND position=$2 AND posted_at >= $3 AND posted_at < $4',[channel,key,new Date(start),new Date(end)])).rows;
+}
+async function saveEdit(t){
+  if(!databaseUrl())return localOperation(d=>{const row=d.tasks.find(x=>x.id===t.id);Object.assign(row,{title:t.title,details:t.details,due:t.due});},true);
+  await storage().query('UPDATE delta_crew_tasks SET title=$2,details=$3,due=$4 WHERE id=$1',[t.id,t.title,t.details,t.due]);
+}
+function sentRange(value){
+  const stamp=deadline(value),m=/^<t:(\d+):[tTdDfFR]>$/.exec(stamp);
+  if(!m)throw new Error('Enter the original message date and time, including timezone.');
+  const ms=Number(m[1])*1000;
+  if(!Number.isFinite(ms)||Math.abs(ms)>8640000000000000)throw new Error('Invalid message time.');
+  const minute=/T\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$/.test(value);
+  return minute?[Math.floor(ms/60000)*60000,Math.floor(ms/60000)*60000+60000]:[ms,ms+1000];
+}
+let editQueue=Promise.resolve();
+function editTask(interaction,ctx){
+  const job=editQueue.then(()=>performEdit(interaction,ctx));editQueue=job.catch(()=>{});return job;
+}
+async function performEdit(interaction,ctx){
+  const key=interaction.options.getString('position',true),group=key==='people'?'people':'leadership';
+  const channelId=ASSIGNED_TASK_CHANNELS[group];
+  const details=interaction.options.getString('details'),due=interaction.options.getString('due'),title=interaction.options.getString('title');
+  if(details===null&&due===null&&title===null)return interaction.editReply('Provide at least one replacement field.');
+  let range;
+  try{range=sentRange(interaction.options.getString('sent',true));if(due!==null)deadline(due);}catch(e){return interaction.editReply(e.message);}
+  const matches=await findPosts(channelId,key,...range);
+  if(matches.length!==1)return interaction.editReply(matches.length?'Multiple assignments match. Use the exact original timestamp including seconds.':'No tracked assignment matches this position and time. Posts made before edit tracking was added are not supported.');
+  const selected=matches[0],channel=await ctx.crew.channels.fetch(channelId);
+  const post=await channel.messages.fetch(selected.post_id);
+  if(post.author.id!==interaction.client.user.id)return interaction.editReply('The original post is not owned by Delta Crew.');
+  const all=await tasksForPost(channelId,post.id),t=all.find(t=>t.id===selected.id);
+  if(!t)return interaction.editReply('Assignment record unavailable.');
+  if(t.recipients.some(r=>r.status==='complete'))return interaction.editReply('This assignment has a completed recipient; create a new task instead.');
+  Object.assign(t,{details:details??t.details,due:due??t.due,title:title??t.title});
+  const content=assignedTaskMessage(group,all.map(x=>({...x,key:x.position,dueText:deadline(x.due)})));
+  const dmContent=dmMessage(key,t.title,t.details,deadline(t.due),t.id);
+  if(content.length>2000||dmContent.length>2000)return interaction.editReply('Updated instructions exceed Discord message limits.');
+  await post.edit({content,allowedMentions:{parse:[]}});
+  try{await saveEdit(t);}catch(e){await post.edit({content:post.content,allowedMentions:{parse:[]}}).catch(()=>{});throw e;}
+  const failures=[];
+  for(const r of t.recipients){
+    if(!r.dm_id||!r.dm_channel_id){failures.push(r.user_id);continue;}
+    try{const dmChannel=await interaction.client.channels.fetch(r.dm_channel_id);const dm=await dmChannel.messages.fetch(r.dm_id);if(dm.author.id!==interaction.client.user.id)throw Error('Not bot message');await dm.edit({content:dmContent,allowedMentions:{parse:[]}});}catch(e){failures.push(r.user_id);}
+  }
+  const logged=await logAssignment(interaction.client,'Assignment Edited',['**Task:** '+t.title,'**Position:** '+POSITIONS[key].label,'**Edited by:** <@'+interaction.user.id+'>','**Original post:** '+post.url,'**Originally sent:** <t:'+Math.floor(post.createdTimestamp/1000)+':F>','**Assignment ID:** `'+t.id+'`','**DM updates failed:** '+failures.length]);
+  return interaction.editReply({content:'Assignment updated: '+post.url+(failures.length?'\nDM updates unavailable for: '+failures.map(id=>'<@'+id+'>').join(' '):'\nOriginal DMs updated.')+(logged?'':'\nLogging failed.'),allowedMentions:{parse:[]}});
+}
+
 async function handleTask(interaction) {
   await interaction.deferReply({ephemeral:true});
   try {
@@ -217,9 +294,10 @@ async function handleTask(interaction) {
     await loadCrewEmojis(interaction.client);
     await init();
     const action=interaction.options.getSubcommand();
+    if(action==='edit')return await editTask(interaction,ctx);
     if(action==='recent'){
       const q={rows:await recentTasks()};
-      return interaction.editReply({content:q.rows.map(t=>'**'+t.title.slice(0,80)+'** · '+t.position+'\n`'+t.id+'`').join('\n')||'No assignments yet.',allowedMentions:{parse:[]}});
+      return interaction.editReply({content:q.rows.map(t=>'**'+t.title.slice(0,80)+'** · '+t.position+(t.posted_at?' · <t:'+Math.floor(Date.parse(t.posted_at)/1000)+':F>':'')+'\n`'+t.id+'`').join('\n')||'No assignments yet.',allowedMentions:{parse:[]}});
     }
     if(action==='status'){
       const id=interaction.options.getString('id',true).trim();
@@ -262,17 +340,18 @@ async function handleTask(interaction) {
       let posted;
       try{posted=await g.channel.send({content:g.content,files:[DIVIDER],allowedMentions:{parse:[],users:ids}});}
       catch(e){console.error('Assigned-task post failed:',e);await logAssignment(interaction.client,'Assignment Post Failed',['**Category:** '+g.group,'**Assigned by:** <@'+interaction.user.id+'>','**Assignment IDs:** '+g.selected.map(t=>t.id).join(', ')]);lines.push(g.group+': posting failed; no DMs sent. IDs: '+g.selected.map(t=>t.id).join(', '));continue;}
-      lines.push(g.group+': '+posted.url);
+      lines.push(g.group+': '+posted.url+' · <t:'+Math.floor(posted.createdTimestamp/1000)+':F>');
+      for(const t of g.selected)await recordPost(t.id,posted);
       for(const t of g.selected){
         lines.push(POSITIONS[t.key].label+' — `'+t.id+'`');
         if(!await logAssignment(interaction.client,'Assignment Created',[
           '**Task:** '+t.title,'**Position:** '+POSITIONS[t.key].label,'**Assigned by:** <@'+interaction.user.id+'>',
           '**Recipients:** '+t.recipients.map(r=>'<@'+r.id+'>').join(' '),'**Deadline:** '+t.dueText,
-          '**Assignment ID:** `'+t.id+'`','**Assigned-task post:** '+posted.url
+          '**Assignment ID:** `'+t.id+'`','**Originally sent:** <t:'+Math.floor(posted.createdTimestamp/1000)+':F>','**Assigned-task post:** '+posted.url
         ]))lines.push('Warning: assignment creation log could not be delivered.');
         for(const r of t.recipients){
           let delivery='delivered';
-          try{await r.member.send({content:dmMessage(t.key,title,t.details,t.dueText,t.id),files:[DIVIDER],components:[buttons(t.id)],allowedMentions:{parse:[]}});}
+          try{const dm=await r.member.send({content:dmMessage(t.key,title,t.details,t.dueText,t.id),files:[DIVIDER],components:[buttons(t.id)],allowedMentions:{parse:[]}});await recordDM(t.id,r.id,dm);}
           catch(e){delivery='failed';}
           await updateDelivery(t.id,r.id,delivery);
           lines.push('<@'+r.id+'>: '+delivery);
