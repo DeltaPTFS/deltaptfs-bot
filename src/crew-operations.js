@@ -144,8 +144,8 @@ async function updateDelivery(id,user,delivery){
   await storage().query('UPDATE delta_crew_task_recipients SET delivery=$3,updated_at=NOW() WHERE task_id=$1 AND user_id=$2',[id,user,delivery]);
 }
 async function updateStatus(id,user,status){
-  if(!databaseUrl())return localOperation(d=>{const r=d.recipients.find(r=>r.task_id===id&&r.user_id===user&&r.status!=='complete'&&r.delivery==='delivered');if(!r)return false;r.status=status;r.updated_at=new Date().toISOString();return true;},true);
-  const q=await storage().query("UPDATE delta_crew_task_recipients SET status=$3,updated_at=NOW() WHERE task_id=$1 AND user_id=$2 AND status<>'complete' AND delivery='delivered' RETURNING user_id",[id,user,status]);return Boolean(q.rowCount);
+  if(!databaseUrl())return localOperation(d=>{const r=d.recipients.find(r=>r.task_id===id&&r.user_id===user&&r.status!=='complete'&&r.status!==status&&r.delivery==='delivered');if(!r)return false;r.status=status;r.updated_at=new Date().toISOString();return true;},true);
+  const q=await storage().query("UPDATE delta_crew_task_recipients SET status=$3,updated_at=NOW() WHERE task_id=$1 AND user_id=$2 AND status<>'complete' AND status<>$3 AND delivery='delivered' RETURNING user_id",[id,user,status]);return Boolean(q.rowCount);
 }
 async function context(interaction) {
   if (!interaction.inGuild() || interaction.guildId!==CREW_GUILD_ID || !FOUNDERS.has(interaction.user.id)) return null;
@@ -183,6 +183,16 @@ function buttons(id,complete=false) {
     new ButtonBuilder().setCustomId('crew-task:complete:'+id).setLabel('Task Complete').setEmoji('✅').setStyle(ButtonStyle.Success).setDisabled(complete),
     new ButtonBuilder().setCustomId('crew-task:loa:'+id).setLabel('LOA Status').setEmoji('🕒').setStyle(ButtonStyle.Secondary).setDisabled(complete)
   );
+}
+const ASSIGNMENT_LOG_CHANNEL_ID='1558607640123408504';
+async function logAssignment(client,event,fields){
+  try{
+    const channel=await client.channels.fetch(ASSIGNMENT_LOG_CHANNEL_ID);
+    if(!channel?.isTextBased()||channel.guildId!==CREW_GUILD_ID)throw new Error('Assignment log channel unavailable in Crew guild');
+    const content='## '+E.delta+' '+event+' | '+E.sky+'\n'+fields.join('\n')+'\n**Recorded:** <t:'+Math.floor(Date.now()/1000)+':F>'+footer;
+    await channel.send({content:content.slice(0,2000),allowedMentions:{parse:[]}});
+    return true;
+  }catch(e){console.error('Assignment logging failed:',e);return false;}
 }
 async function handleTask(interaction) {
   await interaction.deferReply({ephemeral:true});
@@ -235,16 +245,24 @@ async function handleTask(interaction) {
       const ids=[...new Set(g.selected.flatMap(t=>t.recipients.map(r=>r.id)))];
       let posted;
       try{posted=await g.channel.send({content:g.content,files:[DIVIDER],allowedMentions:{parse:[],users:ids}});}
-      catch(e){console.error('Assigned-task post failed:',e);lines.push(g.group+': posting failed; no DMs sent. IDs: '+g.selected.map(t=>t.id).join(', '));continue;}
+      catch(e){console.error('Assigned-task post failed:',e);await logAssignment(interaction.client,'Assignment Post Failed',['**Category:** '+g.group,'**Assigned by:** <@'+interaction.user.id+'>','**Assignment IDs:** '+g.selected.map(t=>t.id).join(', ')]);lines.push(g.group+': posting failed; no DMs sent. IDs: '+g.selected.map(t=>t.id).join(', '));continue;}
       lines.push(g.group+': '+posted.url);
       for(const t of g.selected){
         lines.push(POSITIONS[t.key].label+' — `'+t.id+'`');
+        if(!await logAssignment(interaction.client,'Assignment Created',[
+          '**Task:** '+t.title,'**Position:** '+POSITIONS[t.key].label,'**Assigned by:** <@'+interaction.user.id+'>',
+          '**Recipients:** '+t.recipients.map(r=>'<@'+r.id+'>').join(' '),'**Deadline:** '+t.dueText,
+          '**Assignment ID:** `'+t.id+'`','**Assigned-task post:** '+posted.url
+        ]))lines.push('Warning: assignment creation log could not be delivered.');
         for(const r of t.recipients){
           let delivery='delivered';
           try{await r.member.send({content:dmMessage(t.key,title,t.details,t.dueText,t.id),files:[DIVIDER],components:[buttons(t.id)],allowedMentions:{parse:[]}});}
           catch(e){delivery='failed';}
           await updateDelivery(t.id,r.id,delivery);
           lines.push('<@'+r.id+'>: '+delivery);
+          if(!await logAssignment(interaction.client,delivery==='delivered'?'Assignment DM Delivered':'Assignment DM Failed',[
+            '**Member:** <@'+r.id+'>','**Task:** '+t.title,'**Position:** '+POSITIONS[t.key].label,'**Assignment ID:** `'+t.id+'`'
+          ]))lines.push('Warning: delivery log could not be sent.');
         }
       }
     }
@@ -260,7 +278,12 @@ async function handleButton(interaction) {
     const status=action==='complete'?'complete':'loa_requested';
     if(!await updateStatus(id,interaction.user.id,status))return interaction.editReply('This assignment is not yours, has not been delivered, or is already completed.');
     if(action==='complete')await interaction.message.edit({components:[buttons(id,true)]}).catch(()=>{});
-    return interaction.editReply(action==='complete'?'Task marked complete.':'LOA request recorded for this task. This is not LOA approval; contact GRAH or Cookie.');
+    const records=await taskStatus(id);
+    const logged=await logAssignment(interaction.client,action==='complete'?'Task Completed':'LOA Requested',[
+      '**Member:** <@'+interaction.user.id+'>','**Task:** '+(records[0]?.title||'Unknown'),
+      '**Assignment ID:** `'+id+'`','**Status:** '+(action==='complete'?'Completed':'LOA requested — awaiting Ownership review')
+    ]);
+    return interaction.editReply((action==='complete'?'Task marked complete.':'LOA request recorded for this task. This is not LOA approval; contact GRAH or Cookie.')+(logged?'':' The status was saved, but the logging channel could not be reached.'));
   }catch(e){console.error('Crew task button failed:',e);return interaction.editReply('Unable to update assignment status. Try again or contact Ownership.');}
 }
 module.exports={CREW_GUILD_ID,POSITIONS,FORMATS,ASSIGNED_TASK_CHANNELS,assignedTaskMessage,dmMessage,roleCommand,taskCommand,handleRole,handleTask,handleButton};
