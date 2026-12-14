@@ -63,11 +63,19 @@ function header(title){return '## '+E.delta+' '+title+' | '+E.sky+'\n-# '+E.blan
 const footer=()=> '\n\n-# '+E.wing+' **Keep Climbing, Delta Air Lines.**';
 function assignedTaskMessage(group,tasks){
   const hr=group==='people';
-  const rows=tasks.flatMap(t=>t.recipients.map(r=>'> '+E.name+' **<@'+r.id+'> — '+t.title+' -** ['+t.details+']\n> '+E.blank+' '+E.down+' **Complete** by ['+t.dueText+']'));
-  return header('Assigned Tasks')+
-    '> '+E.blue+' **Hello Delta '+(hr?'Human Resources':'Leadership')+'!** Delta Air Lines Leadership has **assigned tasks** below for **completion.**\n\n'+
-    '> '+E.red+' **Please view** all **relevant information** relating to your **assigned task.** If you have **any questions,** please ping the **appropriate** Leadership member. Failure to complete any **assigned tasks** can and **will** result in action **determined** by **'+(hr?'Delta Leadership':'Delta Board of Directors')+'.**\n\n'+
-    rows.join('\n')+footer();
+  const greeting='Delta '+(hr?'Human Resources':'Leadership');
+  const authority=hr?'Delta Leadership':'Delta Board of Directors';
+  const who=t=>t.recipients.map(r=>'<@'+r.id+'>').join(' ');
+  const shared=tasks.every(t=>t.dueText===tasks[0]?.dueText);
+  const rows=tasks.map(t=>'> '+E.name+' **'+who(t)+' — '+t.title+' -** ['+t.details+']'+
+    (shared?'':'\n> '+E.blank+' '+E.down+' **Complete** by ['+t.dueText+']'));
+  const body=rows.join('\n\n')+(shared?'\n\n> '+E.blank+' '+E.down+' **Complete all assignments by** ['+tasks[0].dueText+']':'');
+  const full=header('Assigned Tasks')+
+    '> '+E.blue+' **Hello '+greeting+'!** Delta Air Lines Leadership has **assigned tasks** below for **completion.**\n\n'+
+    '> '+E.red+' **Please view** all **relevant information** relating to your **assigned task.** If you have **any questions,** please ping the **appropriate** Leadership member. Failure to complete any **assigned tasks** can and **will** result in action **determined** by **'+authority+'.**\n\n'+body+footer();
+  if(full.length<=2000)return full;
+  // Preserve all assignment text, titles, recipients and deadlines; compact only the boilerplate.
+  return '## '+E.delta+' Assigned Tasks | '+E.sky+'\n> '+E.blue+' **Hello '+greeting+'!** Complete your assigned tasks by the deadline. Direct questions to Leadership.\n\n'+body+footer();
 }
 function dmMessage(key,title,details,due,id){
   const f=FORMATS[key];
