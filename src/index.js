@@ -75,6 +75,7 @@ const gatewayIntents = [
   GatewayIntentBits.GuildModeration,
   GatewayIntentBits.GuildInvites,
   GatewayIntentBits.GuildWebhooks,
+  GatewayIntentBits.AutoModerationExecution,
   GatewayIntentBits.GuildMessages,
   GatewayIntentBits.GuildMessageReactions,
   GatewayIntentBits.MessageContent,
@@ -87,7 +88,10 @@ const client = new Client({
 const webhookGuard = require('./webhook-guard').createWebhookGuard({client, guildId: crewOperations.CREW_GUILD_ID, auditType: AuditLogEvent.WebhookCreate, logEvent: crewSecurityLog});
 client.on(Events.GuildAuditLogEntryCreate, (entry, guild) => webhookGuard.onAudit(entry, guild).catch(error => console.error('Webhook audit:', error.message)));
 client.on(Events.WebhooksUpdate || Events.WebhookUpdate || 'webhooksUpdate', channel => webhookGuard.onUpdate(channel).catch(error => console.error('Webhook update:', error.message)));
-client.on(Events.MessageCreate, message => webhookGuard.onMessage(message).catch(error => console.error('Webhook message:', error.message)));
+client.on(Events.MessageCreate, message => webhookGuard.onMessage(message).catch(error => console.error('Raid message:', error.message)));
+client.on(Events.MessageUpdate, async (before, after) => { try { if (after.partial) after = await after.fetch(); if (before.content !== after.content) await webhookGuard.onMessage(after); } catch (error) { console.warn('Raid edited message:', error.message); } });
+client.on(Events.GuildMemberAdd, member => webhookGuard.onJoin(member).catch(error => console.error('Raid join:', error.message)));
+client.on(Events.AutoModerationActionExecution, execution => webhookGuard.onNative(execution).catch(error => console.error('Raid AutoMod:', error.message)));
 const config = loadConfig();
 const database = createDatabase(config.databaseUrl);
 async function effectiveGuildConfig(guildId) {
@@ -743,6 +747,7 @@ client.once(Events.ClientReady, async (readyClient) => {
   try {
     // Delta Crew owns only its assignment and roster commands.
     const crewGuild = await readyClient.guilds.fetch(crewOperations.CREW_GUILD_ID);
+    await webhookGuard.installNative(crewGuild);
     await crewGuild.commands.set([crewOperations.roleCommand.toJSON(), crewOperations.taskCommand.toJSON()]);
     await readyClient.application.commands.set([]);
     for (const guild of readyClient.guilds.cache.values()) {
