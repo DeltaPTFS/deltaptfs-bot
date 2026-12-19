@@ -78,6 +78,7 @@ const gatewayIntents = [
   GatewayIntentBits.AutoModerationExecution,
   GatewayIntentBits.GuildMessages,
   GatewayIntentBits.GuildMessageReactions,
+  GatewayIntentBits.DirectMessageReactions,
   GatewayIntentBits.MessageContent,
 ];
 
@@ -85,13 +86,28 @@ const client = new Client({
   intents: gatewayIntents,
   partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.User],
 });
-const webhookGuard = require('./webhook-guard').createWebhookGuard({client, guildId: crewOperations.CREW_GUILD_ID, auditType: AuditLogEvent.WebhookCreate, logEvent: crewSecurityLog});
-client.on(Events.GuildAuditLogEntryCreate, (entry, guild) => webhookGuard.onAudit(entry, guild).catch(error => console.error('Webhook audit:', error.message)));
-client.on(Events.WebhooksUpdate || Events.WebhookUpdate || 'webhooksUpdate', channel => webhookGuard.onUpdate(channel).catch(error => console.error('Webhook update:', error.message)));
-client.on(Events.MessageCreate, message => webhookGuard.onMessage(message).catch(error => console.error('Raid message:', error.message)));
-client.on(Events.MessageUpdate, async (before, after) => { try { if (after.partial) after = await after.fetch(); if (before.content !== after.content) await webhookGuard.onMessage(after); } catch (error) { console.warn('Raid edited message:', error.message); } });
-client.on(Events.GuildMemberAdd, member => webhookGuard.onJoin(member).catch(error => console.error('Raid join:', error.message)));
-client.on(Events.AutoModerationActionExecution, execution => webhookGuard.onNative(execution).catch(error => console.error('Raid AutoMod:', error.message)));
+const partnershipGuildId = process.env.DELTA_PARTNERSHIP_GUILD_ID?.trim();
+const protectedGuildIds = new Set([crewOperations.CREW_GUILD_ID, partnershipGuildId].filter(id=>/^\d{17,20}$/.test(id||'') && id!==MAIN_DELTA_GUILD_ID));
+const securityGuards = new Map([...protectedGuildIds].map(guildId=>[guildId,require('./webhook-guard').createWebhookGuard({client,guildId,auditType:AuditLogEvent.WebhookCreate,logEvent:crewSecurityLog})]));
+if(!partnershipGuildId||!protectedGuildIds.has(partnershipGuildId)||partnershipGuildId===crewOperations.CREW_GUILD_ID)console.warn('Partnership raid protection requires DELTA_PARTNERSHIP_GUILD_ID set to the distinct authorized partnership server ID.');
+function runSecurity(guildId,method,...args){
+  const guard=securityGuards.get(guildId);
+  if(guard)return guard[method](...args).catch(error=>console.error('Raid '+method+' ('+guildId+'):',error.message));
+}
+client.on(Events.GuildAuditLogEntryCreate, (entry, guild) => runSecurity(guild.id,'onAudit',entry,guild));
+client.on(Events.WebhooksUpdate || Events.WebhookUpdate || 'webhooksUpdate', channel => runSecurity(channel.guild.id,'onUpdate',channel));
+client.on(Events.MessageCreate, message => runSecurity(message.guildId,'onMessage',message));
+client.on(Events.MessageUpdate, async (before, after) => { try { if(!securityGuards.has(after.guildId))return; if (after.partial) after = await after.fetch(); if (before.content !== after.content) await runSecurity(after.guildId,'onMessage',after); } catch (error) { console.warn('Raid edited message:', error.message); } });
+client.on(Events.GuildMemberAdd, member => runSecurity(member.guild.id,'onJoin',member));
+client.on(Events.AutoModerationActionExecution, execution => runSecurity(execution.guild.id,'onNative',execution));
+client.on(Events.GuildCreate,guild=>runSecurity(guild.id,'installNative',guild));
+client.on(Events.MessageReactionAdd,async (reaction,user)=>{
+  if(!reaction.message?.guildId&&!user.bot){
+    for(const guard of securityGuards.values()){
+      try{if(await guard.onReaction(reaction,user))break;}catch(error){console.error('Raid reaction vote:',error.message);}
+    }
+  }
+});
 const config = loadConfig();
 const database = createDatabase(config.databaseUrl);
 async function effectiveGuildConfig(guildId) {
@@ -747,7 +763,10 @@ client.once(Events.ClientReady, async (readyClient) => {
   try {
     // Delta Crew owns only its assignment and roster commands.
     const crewGuild = await readyClient.guilds.fetch(crewOperations.CREW_GUILD_ID);
-    await webhookGuard.installNative(crewGuild);
+    for(const guildId of protectedGuildIds){
+      try{const guild=await readyClient.guilds.fetch(guildId);await runSecurity(guildId,'installNative',guild);console.log('Raid guard ready for '+guild.name+' ('+guildId+')');}
+      catch(error){console.error('Protected guild unavailable '+guildId+': '+error.message);}
+    }
     await crewGuild.commands.set([crewOperations.roleCommand.toJSON(), crewOperations.taskCommand.toJSON()]);
     await readyClient.application.commands.set([]);
     for (const guild of readyClient.guilds.cache.values()) {
@@ -934,9 +953,9 @@ async function sendServerLog(guild, embed, pingLeadership = false) {
 }
 
 async function crewSecurityLog(guild, title, description) {
-  if (guild.id !== crewOperations.CREW_GUILD_ID) return;
+  if (!protectedGuildIds.has(guild.id)) return;
   const stored = await effectiveGuildConfig(guild.id).catch(() => config);
-  const ids = [process.env.CREW_SECURITY_LOG_CHANNEL_ID, stored.logChannelId].filter(Boolean);
+  const ids = [guild.id===crewOperations.CREW_GUILD_ID?process.env.CREW_SECURITY_LOG_CHANNEL_ID:process.env.PARTNERSHIP_SECURITY_LOG_CHANNEL_ID, stored.logChannelId].filter(Boolean);
   const privateLog = channel => channel?.guildId === guild.id && channel.isTextBased() && typeof channel.send === 'function' && channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) === false;
   let channel = null;
   for (const id of ids) {
@@ -947,11 +966,11 @@ async function crewSecurityLog(guild, title, description) {
     const channels = await guild.channels.fetch();
     channel = channels.find(item => privateLog(item) && ['security-logs','server-logs','audit-logs','raid-logs'].includes(item.name));
   }
-  if (!channel) {
+  if (!channel && guild.id===crewOperations.CREW_GUILD_ID) {
     const fallback = await guild.channels.fetch('1558607640123408504').catch(() => null);
     if (privateLog(fallback)) channel = fallback;
   }
-  if (!channel) throw new Error('No private Crew security log channel; configure CREW_SECURITY_LOG_CHANNEL_ID.');
+  if (!channel) throw new Error('No private security log channel in this guild; configure CREW_SECURITY_LOG_CHANNEL_ID or PARTNERSHIP_SECURITY_LOG_CHANNEL_ID.');
   await channel.send({embeds:[{title,color:0xC8102E,description:description.slice(0,4096),timestamp:new Date().toISOString()}],allowedMentions:{parse:[]}});
 }
 
@@ -1650,7 +1669,7 @@ async function handleReactionRole(interaction) {
 }
 
 async function applyReactionRole(reaction, user, add) {
-  if (user.bot || !database.configured) return;
+  if (user.bot || !reaction.message?.guildId || !database.configured) return;
   try {
     if (reaction.partial) await reaction.fetch();
     const mapping = await database.getReactionRole(reaction.message.id, reactionKey(reaction.emoji));
@@ -1851,7 +1870,12 @@ client.on(Events.InviteCreate, async (invite) => {
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
-  if (interaction.isButton() && interaction.customId.startsWith('raid-webhook:')) { await webhookGuard.onButton(interaction).catch(error => console.error('Raid review button:', error.message)); return; }
+  if (interaction.isButton() && interaction.customId.startsWith('raid-webhook:')) {
+    const guard=securityGuards.get(interaction.customId.split(':')[1]);
+    if(guard)await guard.onButton(interaction).catch(error=>console.error('Raid review button:',error.message));
+    else await interaction.reply({content:'This review has expired or is no longer available.'});
+    return;
+  }
   if (interaction.isButton() && interaction.customId.startsWith('crew-task:')) { await crewOperations.handleButton(interaction); return; }
   if (interaction.isChatInputCommand() && interaction.commandName === 'crew-role') { await crewOperations.handleRole(interaction); return; }
   if (interaction.isChatInputCommand() && interaction.commandName === 'crew-task') { await crewOperations.handleTask(interaction); return; }

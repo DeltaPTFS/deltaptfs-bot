@@ -26,16 +26,18 @@ test('ordinary raid still needs both founders and alerts quote neutralized conte
  const bans=[],dms=[],logs=[],timeouts=[];
  const member={moderatable:true,user:{id:'raider',tag:'raider',bot:false},timeout:async duration=>timeouts.push(duration)};
  const guild={id:'crew',ownerId:'owner',members:{cache:new Map([['raider',member]]),ban:async(id,opts)=>bans.push([id,opts.deleteMessageSeconds])}};
- const client={user:{id:'bot'},users:{fetch:async id=>({send:async payload=>{const m={id,payload,edit:async p=>{m.payload=p}};dms.push(m);return m}})}};
+ const client={user:{id:'bot'},users:{fetch:async id=>({send:async payload=>{const m={id,payload,reactions:[],react:async emoji=>m.reactions.push(emoji),edit:async p=>{m.payload=p}};dms.push(m);return m}})}};
  const guard=createWebhookGuard({client,guildId:'crew',auditType:50,logEvent:async(g,t,s)=>logs.push(t+' '+s),logger:{warn(){}}});
- await guard.onMessage({guildId:'crew',guild,member,author:member.user,content:'@everyone I quit',mentions:{everyone:true},delete:async()=>{}});
+ await guard.onMessage({guildId:'crew',guild,member,author:member.user,content:'@everyone I quit *now*',mentions:{everyone:true},delete:async()=>{}});
  assert.equal(bans.length,0);assert.equal(dms.length,2);assert.deepEqual(timeouts,[86400000]);
- assert(dms.every(m=>m.payload.content.includes('SECURITY ALERT')&&m.payload.content.includes('@/everyone I quit')&&m.payload.allowedMentions.parse.length===0));
+ assert(dms.every(m=>m.reactions.length===2&&m.payload.content.includes('Server -')&&m.payload.content.includes('SECURITY ALERT')&&m.payload.content.includes('@/everyone I quit')&&m.payload.allowedMentions.parse.length===0));
  const caseId=dms[0].payload.components[0].components[0].custom_id;
  const click=(id)=>({isButton:()=>true,customId:caseId,user:{id,tag:id},inGuild:()=>false,deferUpdate:async()=>{},reply:async()=>{},followUp:async()=>{}});
- await guard.onButton(click(founderA));await guard.onButton(click(founderA));assert.equal(bans.length,0);
+ const react=(message,id)=>guard.onReaction({message:{id:message.id},emoji:{id:'1558321790827372544'}},{id,tag:id});
+ assert.equal(await react(dms[0],founderB),false); // cannot vote on other founder's DM
+ await react(dms[0],founderA);await guard.onButton(click(founderA));assert.equal(bans.length,0);
  assert(dms.every(m=>m.payload.components[0].components[0].label==='Approved (1/2)'));
- await guard.onButton(click(founderB));assert.deepEqual(bans,[['raider',604800]]);assert(logs.some(l=>l.includes('Approved by '+founderA)));assert(logs.some(l=>l.includes('Approved by '+founderB)));
+ await react(dms[1],founderB);assert.deepEqual(bans,[['raider',604800]]);assert(logs.some(l=>l.includes('Approved by '+founderA)));assert(logs.some(l=>l.includes('Approved by '+founderB)));
  assert(dms.every(m=>m.payload.content.includes('User officially banned.')));
 });
 
@@ -45,4 +47,21 @@ test('confirmed webhook spam is batched by channel',async()=>{
  const guard=createWebhookGuard({client:{},guildId:'crew',auditType:50,logger:{warn(){}}});
  await Promise.all([1,2,3].map(i=>guard.onMessage({id:String(i),guildId:'crew',webhookId:'bad',author:{id:'hook'},channel,createdTimestamp:Date.now(),delete:async()=>individual.push(i)})));
  assert.deepEqual(bulk,[['1','2','3']]);assert.deepEqual(individual,[]);
+});
+
+test('partnership guard independent, no reaction bans on unprotected guild',async()=>{
+ const bans=[],dms=[];
+ const user={id:'raider',tag:'raider',bot:false};
+ const member={user,moderatable:true,timeout:async()=>{}};
+ const guild={id:'partners',name:'Delta Partnerships',ownerId:'owner',members:{cache:new Map([['raider',member]]),ban:async(id)=>bans.push(id)}};
+ const client={user:{id:'bot'},users:{fetch:async id=>({send:async payload=>{const message={id,payload,react:async()=>{},edit:async p=>{message.payload=p}};dms.push(message);return message}})}};
+ const crew=createWebhookGuard({client,guildId:'crew',auditType:50,logger:{warn(){}}});
+ const partner=createWebhookGuard({client,guildId:'partners',auditType:50,logger:{warn(){}}});
+ const message={guildId:'partners',guild,member,author:user,content:'@everyone **spam**',mentions:{everyone:true},delete:async()=>{}};
+ assert.equal(await crew.onMessage(message),false);await partner.onMessage(message);
+ assert.equal(dms.length,2);assert(dms.every(m=>m.payload.content.includes('Delta Partnerships')&&!m.payload.content.includes('function createWebhookGuard')));
+ const reaction={message:{id:dms[0].id},emoji:{id:'1558321808589987890'}};
+ assert.equal(await crew.onReaction(reaction,{id:founderA}),false);
+ assert.equal(await partner.onReaction(reaction,{id:founderA}),true);
+ assert.equal(bans.length,0);assert(dms.every(m=>m.payload.content.includes('Request ignored.')));
 });

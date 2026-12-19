@@ -26,17 +26,19 @@ function bits(value){try{return BigInt(value??0);}catch{return 0n;}}
 
 
 function safeAlertText(value,limit=500){
-  return String(value||'').replace(/\s+/g,' ').slice(0,limit).replace(/@/g,'@/').replace(/</g,'‹').replace(/>/g,'›').replace(/[\\*_\x60~|[\]]/g,'\\function createWebhookGuard(').slice(0,limit);
+  return String(value||'').replace(/\s+/g,' ').slice(0,limit).replace(/@/g,'@/').replace(/</g,'‹').replace(/>/g,'›').replace(/[\\*_`~|\[\]]/g, ch=>'\\'+ch).slice(0,limit);
 }
-function securityFormat(actorId,actor,reason,evidence,voting=true,status=''){
+function securityFormat(actorId,actor,reason,evidence,voting=true,status='',guild=null){
   const identity=actorId?'<@'+actorId+'>, '+safeAlertText(actor,100)+' ('+actorId+')':'Unknown (audit attribution unavailable)';
+  const server=guild?'\n> **Server -** '+safeAlertText(guild.name||guild.id,100)+' ('+guild.id+')':'';
   const action=safeAlertText(reason,380)+(evidence?'\n> **Message:** "'+safeAlertText(evidence,500)+'"':'');
-  return "## <:Warning:1558321539491823627> SECURITY ALERT\n-# <:Blank:1539450419158323220> <:DownwardShift:1539450554684801044> 1021 N Outer Loop Rd, East Point, GA, 30344.\n\n> <:Tracking:1558321564137558156> **A new security alert needs your attention!** Review **all details below!**\n\n> <:Checklist:1558321861278965860> **Details**\n\n"+"> <:Nametag:1558320897696473209> **User -** "+identity+'\n'+"> <:PersonalScreen:1539450039330414703> **Action Done -** "+action+(voting?"\n\n## <:AgentAssist:1558321831868366919> Would you like to ban them?\n\n> <:CheckMark:1558321790827372544> **Yes.**\n> <:XMark:1558321808589987890> **No.**":'')+(status?'\n\n'+status:'')+"\n\n-# <:WingPinLogo:1539450205471252524> **Keep Climbing, Delta Air Lines.**";
+  return "## <:Warning:1558321539491823627> SECURITY ALERT\n-# <:Blank:1539450419158323220> <:DownwardShift:1539450554684801044> 1021 N Outer Loop Rd, East Point, GA, 30344.\n\n> <:Tracking:1558321564137558156> **A new security alert needs your attention!** Review **all details below!**\n\n> <:Checklist:1558321861278965860> **Details**\n\n"+"> <:Nametag:1558320897696473209> **User -** "+identity+server+'\n'+"> <:PersonalScreen:1539450039330414703> **Action Done -** "+action+(voting?"\n\n## <:AgentAssist:1558321831868366919> Would you like to ban them?\n\n> <:CheckMark:1558321790827372544> **Yes.**\n> <:XMark:1558321808589987890> **No.**":'')+(status?'\n\n'+status:'')+"\n\n-# <:WingPinLogo:1539450205471252524> **Keep Climbing, Delta Air Lines.**";
 }
 
 function createWebhookGuard({client, guildId, auditType, logEvent, logger = console}) {
   const seen = new Map(), cases = new Map(), recent = new Map(), nativeHits = new Map(), audits = new Map(), notices = new Map(), campaigns = new Map(), reviews = new Map(), quarantine = new Map(), containment = new Map(), directMentions = new Map(), nativeMassRules = new Set();
   const joins=[];let raidUntil=0,lastPrune=0;
+  const dmCases=new Map();
   const started = Date.now();
   let lastScan = 0;
 
@@ -49,13 +51,13 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
   }
   function components(review) {
     return [{type:1,components:[
-      {type:2,style:3,label:review.approvals.size ? 'Approved ('+review.approvals.size+'/2)'+(review.failed?' — Retry Ban':'') : 'Yes — Approve (0/2)',custom_id:PREFIX+review.id+':yes',disabled:review.resolved||!review.actorId},
-      {type:2,style:4,label:review.declined?'Declined':'No — Do Not Ban',custom_id:PREFIX+review.id+':no',disabled:review.resolved}
+      {type:2,style:3,label:review.approvals.size ? 'Approved ('+review.approvals.size+'/2)'+(review.failed?' — Retry Ban':'') : 'Yes — Approve (0/2)',custom_id:PREFIX+guildId+':'+review.id+':yes',disabled:review.resolved||!review.actorId},
+      {type:2,style:4,label:review.declined?'Declined':'No — Do Not Ban',custom_id:PREFIX+guildId+':'+review.id+':no',disabled:review.resolved}
     ]}];
   }
   async function sync(review) {
     await Promise.allSettled(review.messages.map(async message=>{
-      try { await message.edit({content:securityFormat(review.actorId,review.actor,review.reason,review.evidence,!review.resolved,review.status),components:components(review),allowedMentions:{parse:[]}}); }
+      try { await message.edit({content:securityFormat(review.actorId,review.actor,review.reason,review.evidence,!review.resolved,review.status,review.guild),components:components(review),allowedMentions:{parse:[]}}); }
       catch(error){logger.warn('Crew review DM update failed: '+error.message);}
     }));
   }
@@ -99,7 +101,7 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     }
     const status=await banTask;
     const reason='Unauthorized webhook creation | Webhook '+(targetId||'unknown')+' | Removed: '+removed;
-    const alert=securityFormat(actorId,actor,reason,null,false,status);
+    const alert=securityFormat(actorId,actor,reason,null,false,status,guild);
     await record(guild,'Unauthorized webhook',alert);
     await Promise.allSettled(FOUNDERS.map(async uid=>{
       try{const user=await client.users.fetch(uid);await user.send({content:alert,allowedMentions:{parse:[]}});}catch(error){logger.warn('Webhook alert DM failed: '+error.message);}
@@ -113,15 +115,24 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     const timer=setTimeout(()=>serialize(review,async()=>{
       if(review.resolved)return;
       review.resolved=true;review.status='Review expired ('+review.approvals.size+'/2). No ban was issued.';
-      await sync(review);cases.delete(review.id);
+      await sync(review);forgetReview(review);
       await record(guild,'Raid review expired','Case '+review.id+' | User '+(actorId||'unknown')+' | '+review.status);
     }).catch(()=>{}),REVIEW_MS);
     timer.unref?.();review.timer=timer;
     await Promise.allSettled(FOUNDERS.map(async uid=>{
       try{
         const user=await client.users.fetch(uid);
-        const message=await user.send({content:securityFormat(actorId,actor,reason,evidence,true,review.status),components:components(review),allowedMentions:{parse:[]}});
-        await serialize(review,async()=>{review.messages.push(message);await sync(review);});
+        const message=await user.send({content:securityFormat(actorId,actor,reason,evidence,true,review.status,guild),components:components(review),allowedMentions:{parse:[]}});
+        await serialize(review,async()=>{
+          review.messages.push(message);
+          if(!review.resolved)dmCases.set(message.id,{review,uid});
+          await sync(review);
+        });
+        if(!review.resolved&&typeof message.react==='function'){
+          for(const [emoji,fallback] of [['CheckMark:1558321790827372544','✅'],['XMark:1558321808589987890','❌']]){
+            try{await message.react(emoji);}catch(error){try{await message.react(fallback);}catch(retry){logger.warn('Raid DM reaction failed: '+retry.message);}}
+          }
+        }
       }catch(error){logger.warn('Raid alert DM failed for '+uid+': '+error.message);}
     }));
     await record(guild,'Raid review requested','Case '+review.id+' | User '+actor+' ('+(actorId||'unknown')+') | Reason: '+reason+' | DMs: '+review.messages.length+'/2');
@@ -233,46 +244,41 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
           try{rule=await guild.autoModerationRules.create({name:'Delta Crew Raid Guard — '+name,eventType:1,triggerType:type,triggerMetadata:metadata,actions:[{type:1}],enabled:true,reason:'Delta Crew raid protection'});}
           catch(error){logger.warn('Crew native AutoMod creation unavailable: '+error.message);continue;}
         }
-        if(!rule.enabled)continue;
+        if(!rule.enabled){try{rule=await rule.edit({enabled:true,reason:'Enable Delta raid protection'});}catch(error){logger.warn('Unable to enable native rule: '+error.message);continue;}}
         if(type===1)nativeMassRules.add(rule.id);
         if(type===5)await nativeDayTimeout(rule);
       }
     }catch(error){logger.warn('Crew native AutoMod unavailable: '+error.message);}
   }
 
-  async function onButton(interaction){
-    if(!interaction.isButton()||!interaction.customId.startsWith(PREFIX))return false;
-    const [,id,action]=interaction.customId.split(':');
-    if(!FOUNDERS.includes(interaction.user.id)||interaction.inGuild()){
-      await interaction.reply({content:'Only Cookie and GRAH can decide this private review.',ephemeral:true});return true;
-    }
-    const review=cases.get(id);
-    if(!review||!['yes','no'].includes(action)){
-      await interaction.reply({content:'This review has expired or is no longer available.'});return true;
-    }
-    await interaction.deferUpdate();
+  function forgetReview(review){
+    cases.delete(review.id);
+    for(const message of review.messages)dmCases.delete(message.id);
+  }
+  async function decide(review,user,action,respond=async()=>{}){
+    const id=review.id;
     await serialize(review,async()=>{
-      if(review.resolved){await interaction.followUp({content:'This review has already been decided.'});return;}
-      const voter=interaction.user.tag||interaction.user.username||interaction.user.id;
-      const identity=voter+' ('+interaction.user.id+')';
+      if(review.resolved){await respond('This review has already been decided.');return;}
+      const voter=user.tag||user.username||user.id;
+      const identity=voter+' ('+user.id+')';
       if(action==='yes'){
         if(!review.actorId||[review.guild.ownerId,client.user?.id,...FOUNDERS].includes(review.actorId)){
-          await interaction.followUp({content:'Creator is unknown or protected; manual review required.'});return;
+          await respond('Creator is unknown or protected; manual review required.');return;
         }
-        const first=!review.approvals.has(interaction.user.id);
-        review.approvals.set(interaction.user.id,identity);
+        const first=!review.approvals.has(user.id);
+        review.approvals.set(user.id,identity);
         const count=review.approvals.size;
         if(first)await record(review.guild,'Raid approval recorded','Case '+id+' | Creator '+review.actorId+' | Reason: '+review.reason+' | Approved by '+identity+' | '+count+'/2');
         if(!FOUNDERS.every(uid=>review.approvals.has(uid))){
           review.status='Approved ('+count+'/2). Waiting for the other founder. No ban has been issued.';
-          await sync(review);await interaction.followUp({content:'Your vote is recorded ('+count+'/2).'});return;
+          await sync(review);await respond('Your vote is recorded ('+count+'/2).');return;
         }
         try{
           await review.guild.members.ban(review.actorId,{deleteMessageSeconds:PURGE_SECONDS,reason:'Delta Crew: raid review — unanimously approved by both founders'});
         }catch(error){
           review.failed=true;review.status='Approved (2/2), but the ban failed. Check permissions and retry.';
           await sync(review);await record(review.guild,'Raid ban failed','Case '+id+' | Creator '+review.actorId+' | '+error.message);
-          await interaction.followUp({content:review.status});return;
+          await respond(review.status);return;
         }
         review.status="<:CheckMark:1558321790827372544> **User officially banned.** Approved (2/2); seven-day message purge requested.";
       }else{
@@ -281,9 +287,34 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
       review.resolved=true;clearTimeout(review.timer);
       await sync(review);
       await record(review.guild,'Raid review decision','Case '+id+' | Creator '+(review.actorId||'unknown')+' | Reason: '+review.reason+' | Approvals: '+([...review.approvals.values()].join(', ')||'None')+' | Final reviewer: '+identity+' | '+review.status);
-      await interaction.followUp({content:review.status});
-      cases.delete(id);
+      await respond(review.status);
+      forgetReview(review);
     });
+  }
+
+  async function onButton(interaction){
+    if(!interaction.isButton()||!interaction.customId.startsWith(PREFIX))return false;
+    const [,serverId,id,action]=interaction.customId.split(':');
+    if(serverId!==guildId)return false;
+    if(!FOUNDERS.includes(interaction.user.id)||interaction.inGuild()){
+      await interaction.reply({content:'Only Cookie and GRAH can decide this private review.'});return true;
+    }
+    const review=cases.get(id);
+    if(!review||!['yes','no'].includes(action)){
+      await interaction.reply({content:'This review has expired or is no longer available.'});return true;
+    }
+    await interaction.deferUpdate();
+    await decide(review,interaction.user,action,content=>interaction.followUp({content}));
+    return true;
+  }
+  async function onReaction(reaction,user){
+    if(!FOUNDERS.includes(user?.id)||user.bot)return false;
+    const target=dmCases.get(reaction.message?.id);
+    if(!target||target.uid!==user.id||reaction.message?.guildId||reaction.message?.guild)return false;
+    const key=reaction.emoji?.id||reaction.emoji?.name;
+    const action=key==='1558321790827372544'||key==='✅'?'yes':key==='1558321808589987890'||key==='❌'?'no':null;
+    if(!action)return false;
+    await decide(target.review,user,action);
     return true;
   }
 
@@ -373,7 +404,7 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     await Promise.allSettled([contain(message.guild,id,reason,message.member,message.content),queueDelete(message)]);
     return true;
   }
-  return {onAudit,onUpdate,onMessage,onButton,onJoin,onNative,installNative,flood};
+  return {onAudit,onUpdate,onMessage,onButton,onReaction,onJoin,onNative,installNative,flood};
 }
 
 module.exports={createWebhookGuard};
