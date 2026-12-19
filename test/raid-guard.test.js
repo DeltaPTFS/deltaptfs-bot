@@ -65,3 +65,14 @@ test('partnership guard independent, no reaction bans on unprotected guild',asyn
  assert.equal(await partner.onReaction(reaction,{id:founderA}),true);
  assert.equal(bans.length,0);assert(dms.every(m=>m.payload.content.includes('Request ignored.')));
 });
+
+test('protected founder receives branded alert with divider and safe evidence, no voting actions',async()=>{
+ const dms=[];let timeouts=0,bans=0;
+ const member={user:{id:founderA,tag:'Cookie',bot:false},moderatable:true,timeout:async()=>timeouts++};
+ const guild={id:'crew',name:'Delta Crew',ownerId:'owner',members:{cache:new Map([[founderA,member]]),ban:async()=>bans++}};
+ const client={user:{id:'bot'},users:{fetch:async id=>({send:async payload=>dms.push(payload)})}};
+ const guard=createWebhookGuard({client,guildId:'crew',auditType:50,logger:{warn(){}}});
+ await guard.onMessage({guildId:'crew',guild,member,author:member.user,content:'@everyone testing *spam*',mentions:{everyone:true},delete:async()=>{}});
+ assert.equal(timeouts,0);assert.equal(bans,0);assert.equal(dms.length,2);
+ assert(dms.every(m=>m.content.includes('SECURITY ALERT')&&m.content.includes('@/everyone testing')&&m.content.includes('Delta Crew')&&m.files[0].endsWith('crew-divider.png')&&!m.components));
+});

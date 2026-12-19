@@ -1,4 +1,6 @@
 'use strict';
+const {join}=require('node:path');
+const DIVIDER=join(__dirname,'../assets/crew-divider.png');
 
 // Audit-confirmed prohibited webhook creation is automatically banned; other bans require both founders.
 const FOUNDERS = ['1263248306264608871', '874702650845843466'];
@@ -104,7 +106,7 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     const alert=securityFormat(actorId,actor,reason,null,false,status,guild);
     await record(guild,'Unauthorized webhook',alert);
     await Promise.allSettled(FOUNDERS.map(async uid=>{
-      try{const user=await client.users.fetch(uid);await user.send({content:alert,allowedMentions:{parse:[]}});}catch(error){logger.warn('Webhook alert DM failed: '+error.message);}
+      try{const user=await client.users.fetch(uid);await user.send({content:alert,files:[DIVIDER],allowedMentions:{parse:[]}});}catch(error){logger.warn('Webhook alert DM failed: '+error.message);}
     }));
   }
 
@@ -122,7 +124,7 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     await Promise.allSettled(FOUNDERS.map(async uid=>{
       try{
         const user=await client.users.fetch(uid);
-        const message=await user.send({content:securityFormat(actorId,actor,reason,evidence,true,review.status,guild),components:components(review),allowedMentions:{parse:[]}});
+        const message=await user.send({content:securityFormat(actorId,actor,reason,evidence,true,review.status,guild),files:[DIVIDER],components:components(review),allowedMentions:{parse:[]}});
         await serialize(review,async()=>{
           review.messages.push(message);
           if(!review.resolved)dmCases.set(message.id,{review,uid});
@@ -138,12 +140,12 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     await record(guild,'Raid review requested','Case '+review.id+' | User '+actor+' ('+(actorId||'unknown')+') | Reason: '+reason+' | DMs: '+review.messages.length+'/2');
   }
 
-  async function notify(guild,key,title,description){
+  async function notify(guild,key,title,description,{actorId=null,actor='',evidence=null,status=''}={}){
     const now=Date.now();for(const [k,t] of notices)if(now-t>300000)notices.delete(k);
     if(notices.has(key))return;notices.set(key,now);
     await record(guild,title,description);
     await Promise.allSettled(FOUNDERS.map(async id=>{
-      try{const user=await client.users.fetch(id);await user.send({content:'**'+title+'**\n'+description,allowedMentions:{parse:[]}});}
+      try{const user=await client.users.fetch(id);await user.send({content:securityFormat(actorId,actor,title+': '+description,evidence,false,status,guild),files:[DIVIDER],allowedMentions:{parse:[]}});}
       catch(error){logger.warn('Crew security DM failed: '+error.message);}
     }));
   }
@@ -169,7 +171,7 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
   async function contain(guild,userId,reason,knownMember,evidence){
     if(!userId)return;
     if([guild.ownerId,...FOUNDERS].includes(userId)){
-      await notify(guild,userId+':protected-raid','Delta Crew — privileged raid activity','User: '+userId+' | '+reason+' | Protected account; immediate manual intervention required.');return;
+      await notify(guild,userId+':protected-raid','Delta Crew — privileged raid activity',reason,{actorId:userId,actor:knownMember?.user?.tag||guild.members.cache?.get(userId)?.user?.tag||userId,evidence,status:'Protected leadership account — Raid Guard did not issue a timeout or ban. Review manually.'});return;
     }
     if(userId===client.user?.id)return;
     const now=Date.now(),prev=containment.get(userId);
@@ -189,15 +191,15 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     const changes=entry.changes||[];
     const elevated=changes.some(ch=>['permissions','allow'].includes(ch.key)&&(bits(ch.new)&~bits(ch.old)&RISK)!==0n)||
       changes.some(ch=>ch.key==='$add'&&Array.isArray(ch.new)&&ch.new.some(r=>(bits(guild.roles.cache.get(r.id)?.permissions?.bitfield)&RISK)!==0n));
-    if(elevated&&(!FOUNDERS.includes(actor)||changes.some(ch=>['permissions','allow'].includes(ch.key)&&(bits(ch.new)&~bits(ch.old)&(1n<<3n))!==0n)))await notify(guild,actor+':privilege','Delta Crew — privilege escalation','Actor: '+actor+' | Target: '+target+' | Privileged permission granted. No automatic role changes.');
-    if([28,142].includes(kind)||(kind===141&&!FOUNDERS.includes(actor)))await notify(guild,actor+':'+kind,'Delta Crew — security configuration changed','Actor: '+actor+' | Action: '+kind+' | Target: '+target);
-    if(kind===1&&changes.some(ch=>['verification_level','explicit_content_filter','mfa_level'].includes(ch.key)&&Number(ch.new)<Number(ch.old)))await notify(guild,actor+':security-level','Delta Crew — security level lowered','Actor: '+actor+' | Check guild security settings.');
+    if(elevated&&(!FOUNDERS.includes(actor)||changes.some(ch=>['permissions','allow'].includes(ch.key)&&(bits(ch.new)&~bits(ch.old)&(1n<<3n))!==0n)))await notify(guild,actor+':privilege','Delta Crew — privilege escalation','Actor: '+actor+' | Target: '+target+' | Privileged permission granted. No automatic role changes.',{actorId:actor,actor:entry.executor?.tag||actor});
+    if([28,142].includes(kind)||(kind===141&&!FOUNDERS.includes(actor)))await notify(guild,actor+':'+kind,'Delta Crew — security configuration changed','Actor: '+actor+' | Action: '+kind+' | Target: '+target,{actorId:actor,actor:entry.executor?.tag||actor});
+    if(kind===1&&changes.some(ch=>['verification_level','explicit_content_filter','mfa_level'].includes(ch.key)&&Number(ch.new)<Number(ch.old)))await notify(guild,actor+':security-level','Delta Crew — security level lowered','Actor: '+actor+' | Check guild security settings.',{actorId:actor,actor:entry.executor?.tag||actor});
     if(![12,32,20,21,22,28,142].includes(kind))return;
     const now=Date.now(),list=audits.get(actor)||[];
     const active=list.filter(x=>now-x.time<60000);active.push({time:now,kind});audits.set(actor,active.slice(-20));
     const destructive=active.filter(x=>[12,32,142].includes(x.kind)).length;
     if(active.length===4||(destructive===2&&[12,32,142].includes(kind))){
-      await notify(guild,actor+':destructive','Delta Crew — destructive activity surge','Actor: '+actor+' | '+active.length+' destructive/moderation actions in 60 seconds.');
+      await notify(guild,actor+':destructive','Delta Crew — destructive activity surge','Actor: '+actor+' | '+active.length+' destructive/moderation actions in 60 seconds.',{actorId:actor,actor:entry.executor?.tag||actor});
       // Moderators may legitimately ban several raiders. Only destructive infrastructure changes request review.
       if(destructive>=2&&!FOUNDERS.includes(actor)&&actor!==guild.ownerId){
         await requestReview({id:'a'+entry.id,guild,actorId:actor,actor:entry.executor?.tag||actor,reason:'Repeated destructive administrative actions'});
