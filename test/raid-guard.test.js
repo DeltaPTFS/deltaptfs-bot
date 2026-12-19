@@ -22,3 +22,11 @@ test('webhook creation removes webhook, but both founders must vote for ban',asy
  assert(dms.every(m=>m.payload.components[0].components[0].label==='Approved (1/2)'));
  await guard.onButton(click(founderB));assert.deepEqual(bans,[['raider',604800]]);assert(logs.some(l=>l.includes('Approved by '+founderA)));assert(logs.some(l=>l.includes('Approved by '+founderB)));
 });
+
+test('confirmed webhook spam is batched by channel',async()=>{
+ const bulk=[],individual=[];
+ const channel={id:'channel',bulkDelete:async ids=>{bulk.push(ids);}};
+ const guard=createWebhookGuard({client:{},guildId:'crew',auditType:50,logger:{warn(){}}});
+ await Promise.all([1,2,3].map(i=>guard.onMessage({id:String(i),guildId:'crew',webhookId:'bad',author:{id:'hook'},channel,createdTimestamp:Date.now(),delete:async()=>individual.push(i)})));
+ assert.deepEqual(bulk,[['1','2','3']]);assert.deepEqual(individual,[]);
+});

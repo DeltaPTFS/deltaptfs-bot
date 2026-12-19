@@ -279,10 +279,46 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
       }
     }catch(error){logger.warn('Webhook audit fallback failed: '+error.message);}
   }
+  const deleteQueues=new Map();
+  async function queueDelete(message){
+    const channel=message.channel;
+    if(!channel||!message.id){try{await message.delete();}catch(error){if(error.code!==10008)logger.warn('Raid deletion failed: '+error.message);}return;}
+    const key=channel.id;
+    let queue=deleteQueues.get(key);
+    if(!queue){
+      queue={pending:new Map([[message.id,message]]),task:null};
+      deleteQueues.set(key,queue);
+      queue.task=(async()=>{
+        try{
+          while(queue.pending.size){
+            await new Promise(resolve=>setTimeout(resolve,100));
+            let batch=[...queue.pending.values()].slice(0,100);
+            for(const m of batch)queue.pending.delete(m.id);
+            const fresh=batch.filter(m=>m.createdTimestamp>Date.now()-14*86400000);
+            if(fresh.length>=2&&typeof channel.bulkDelete==='function'){
+              try{
+                await channel.bulkDelete(fresh.map(m=>m.id),false);
+                const ids=new Set(fresh.map(m=>m.id));batch=batch.filter(m=>!ids.has(m.id));
+              }catch(error){
+                if(error.status===429){
+                  await new Promise(resolve=>setTimeout(resolve,2000));
+                  try{await channel.bulkDelete(fresh.map(m=>m.id),false);}catch(retry){logger.warn('Raid bulk delete retry failed: '+retry.message);}
+                  const ids=new Set(fresh.map(m=>m.id));batch=batch.filter(m=>!ids.has(m.id));
+                }else logger.warn('Raid bulk delete failed; using individual deletes: '+error.message);
+              }
+            }
+            for(const m of batch){try{await m.delete();}catch(error){if(error.code!==10008)logger.warn('Raid message delete failed: '+error.message);}}
+          }
+        }finally{deleteQueues.delete(key);}
+      })();
+    }
+    queue.pending.set(message.id,message);
+    return queue.task;
+  }
   async function onMessage(message){
     if(message.guildId!==guildId||message.author?.id===client.user?.id)return false;
     if(message.webhookId&&!message.interactionMetadata&&!message.interaction){
-      try{await message.delete();}catch(error){if(error.code!==10008)logger.warn('Prohibited webhook message delete failed: '+error.message);}
+      await queueDelete(message);
       return true;
     }
     if(message.webhookId||!message.author?.id||(message.author.bot&&!flood(message.content||'')))return false;
@@ -316,7 +352,7 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     if(!reason&&!trusted&&(text.match(/https?:\/\/|www\./gi)||[]).length>=5)reason='Link flooding';
     if(!reason&&now<raidUntil&&dupes>=2&&fingerprint.length>=40&&message.member?.joinedTimestamp&&now-message.member.joinedTimestamp<900000)reason='Repeated flood during join surge';
     if(!reason)return false;
-    await Promise.allSettled([contain(message.guild,id,reason,message.member),message.delete().catch(error=>{if(error.code!==10008)logger.warn('Crew raid message delete failed: '+error.message);})]);
+    await Promise.allSettled([contain(message.guild,id,reason,message.member),queueDelete(message)]);
     return true;
   }
   return {onAudit,onUpdate,onMessage,onButton,onJoin,onNative,installNative,flood};
