@@ -74,6 +74,7 @@ const gatewayIntents = [
   GatewayIntentBits.GuildMembers,
   GatewayIntentBits.GuildModeration,
   GatewayIntentBits.GuildInvites,
+  GatewayIntentBits.GuildWebhooks,
   GatewayIntentBits.GuildMessages,
   GatewayIntentBits.GuildMessageReactions,
   GatewayIntentBits.MessageContent,
@@ -83,6 +84,10 @@ const client = new Client({
   intents: gatewayIntents,
   partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.User],
 });
+const webhookGuard = require('./webhook-guard').createWebhookGuard({client, guildId: crewOperations.CREW_GUILD_ID, auditType: AuditLogEvent.WebhookCreate});
+client.on(Events.GuildAuditLogEntryCreate, (entry, guild) => webhookGuard.onAudit(entry, guild).catch(error => console.error('Webhook audit:', error.message)));
+client.on(Events.WebhooksUpdate || Events.WebhookUpdate || 'webhooksUpdate', channel => webhookGuard.onUpdate(channel).catch(error => console.error('Webhook update:', error.message)));
+client.on(Events.MessageCreate, message => webhookGuard.onMessage(message).catch(error => console.error('Webhook message:', error.message)));
 const config = loadConfig();
 const database = createDatabase(config.databaseUrl);
 async function effectiveGuildConfig(guildId) {
