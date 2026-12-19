@@ -1,6 +1,6 @@
 'use strict';
 
-// Crew webhook containment; permanent user sanctions require both verified founders.
+// Audit-confirmed prohibited webhook creation is automatically banned; other bans require both founders.
 const FOUNDERS = ['1263248306264608871', '874702650845843466'];
 const PURGE_SECONDS = 604800;
 const PREFIX = 'raid-webhook:';
@@ -24,6 +24,16 @@ function flood(raw=''){
 function bits(value){try{return BigInt(value??0);}catch{return 0n;}}
 
 
+
+function safeAlertText(value,limit=500){
+  return String(value||'').replace(/\s+/g,' ').slice(0,limit).replace(/@/g,'@/').replace(/</g,'‹').replace(/>/g,'›').replace(/[\\*_\x60~|[\]]/g,'\\function createWebhookGuard(').slice(0,limit);
+}
+function securityFormat(actorId,actor,reason,evidence,voting=true,status=''){
+  const identity=actorId?'<@'+actorId+'>, '+safeAlertText(actor,100)+' ('+actorId+')':'Unknown (audit attribution unavailable)';
+  const action=safeAlertText(reason,380)+(evidence?'\n> **Message:** "'+safeAlertText(evidence,500)+'"':'');
+  return "## <:Warning:1558321539491823627> SECURITY ALERT\n-# <:Blank:1539450419158323220> <:DownwardShift:1539450554684801044> 1021 N Outer Loop Rd, East Point, GA, 30344.\n\n> <:Tracking:1558321564137558156> **A new security alert needs your attention!** Review **all details below!**\n\n> <:Checklist:1558321861278965860> **Details**\n\n"+"> <:Nametag:1558320897696473209> **User -** "+identity+'\n'+"> <:PersonalScreen:1539450039330414703> **Action Done -** "+action+(voting?"\n\n## <:AgentAssist:1558321831868366919> Would you like to ban them?\n\n> <:CheckMark:1558321790827372544> **Yes.**\n> <:XMark:1558321808589987890> **No.**":'')+(status?'\n\n'+status:'')+"\n\n-# <:WingPinLogo:1539450205471252524> **Keep Climbing, Delta Air Lines.**";
+}
+
 function createWebhookGuard({client, guildId, auditType, logEvent, logger = console}) {
   const seen = new Map(), cases = new Map(), recent = new Map(), nativeHits = new Map(), audits = new Map(), notices = new Map(), campaigns = new Map(), reviews = new Map(), quarantine = new Map(), containment = new Map(), directMentions = new Map(), nativeMassRules = new Set();
   const joins=[];let raidUntil=0,lastPrune=0;
@@ -39,13 +49,13 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
   }
   function components(review) {
     return [{type:1,components:[
-      {type:2,style:3,label:review.approvals.size ? 'Approved ('+review.approvals.size+'/2)'+(review.failed?' — Retry Ban':'') : 'Approve (0/2)',custom_id:PREFIX+review.id+':yes',disabled:review.resolved||!review.actorId},
+      {type:2,style:3,label:review.approvals.size ? 'Approved ('+review.approvals.size+'/2)'+(review.failed?' — Retry Ban':'') : 'Yes — Approve (0/2)',custom_id:PREFIX+review.id+':yes',disabled:review.resolved||!review.actorId},
       {type:2,style:4,label:review.declined?'Declined':'No — Do Not Ban',custom_id:PREFIX+review.id+':no',disabled:review.resolved}
     ]}];
   }
   async function sync(review) {
     await Promise.allSettled(review.messages.map(async message=>{
-      try { await message.edit({content:review.status,components:components(review),allowedMentions:{parse:[]}}); }
+      try { await message.edit({content:securityFormat(review.actorId,review.actor,review.reason,review.evidence,!review.resolved,review.status),components:components(review),allowedMentions:{parse:[]}}); }
       catch(error){logger.warn('Crew review DM update failed: '+error.message);}
     }));
   }
@@ -65,6 +75,14 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     const targetId=entry.targetId||entry.target?.id;
     const actorId=entry.executorId||entry.executor?.id;
     const actor=entry.executor?.tag||entry.executor?.username||(actorId?('User '+actorId):'Unknown');
+    const banTask=(async()=>{
+      if(!actorId)return 'Automatic ban not issued: creator could not be verified.';
+      if([guild.ownerId,client.user?.id].includes(actorId))return 'Automatic ban unavailable: Discord owner or bot account; immediate manual intervention required.';
+      try{
+        await guild.members.ban(actorId,{deleteMessageSeconds:PURGE_SECONDS,reason:'Delta Crew: audit-confirmed prohibited webhook creation'});
+        return "<:CheckMark:1558321790827372544> **User officially banned.** Automatic ban; seven-day message purge requested.";
+      }catch(error){logger.warn('Automatic webhook ban failed: '+error.message);return 'Automatic ban failed; check Ban Members and role hierarchy. Immediate manual intervention required.';}
+    })();
     let removed=false, channel=null;
     if(targetId){
       try{
@@ -76,20 +94,21 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     if(channel?.messages?.fetch){
       try{
         const messages=await channel.messages.fetch({limit:100});
-        for(const message of messages.values()){
-          if(message.webhookId===targetId){
-            try{await message.delete();}catch(error){if(error.code!==10008)logger.warn('Webhook history cleanup failed: '+error.message);}
-          }
-        }
+        await Promise.allSettled([...messages.values()].filter(message=>message.webhookId===targetId).map(queueDelete));
       }catch(error){logger.warn('Webhook history fetch failed: '+error.message);}
     }
-    const status=actorId?await applyTimeout(guild,actorId,'Audit-confirmed unauthorized webhook creation'):'Timeout unavailable: creator unknown.';
-    await requestReview({id:String(entry.id),guild,actorId,actor,reason:'Unauthorized webhook creation | Webhook '+(targetId||'unknown')+' | Removed: '+removed+'\nContainment: '+status});
+    const status=await banTask;
+    const reason='Unauthorized webhook creation | Webhook '+(targetId||'unknown')+' | Removed: '+removed;
+    const alert=securityFormat(actorId,actor,reason,null,false,status);
+    await record(guild,'Unauthorized webhook',alert);
+    await Promise.allSettled(FOUNDERS.map(async uid=>{
+      try{const user=await client.users.fetch(uid);await user.send({content:alert,allowedMentions:{parse:[]}});}catch(error){logger.warn('Webhook alert DM failed: '+error.message);}
+    }));
   }
 
-  async function requestReview({id,guild,actorId,actor,reason}){
+  async function requestReview({id,guild,actorId,actor,reason,evidence}){
     if(cases.has(id))return;
-    const review={id,guild,actorId,actor,reason,approvals:new Map(),messages:[],resolved:false,declined:false,failed:false,tail:Promise.resolve(),status:'Awaiting Cookie and GRAH (0/2). No ban has been issued.'};
+    const review={id,guild,actorId,actor,reason,evidence,approvals:new Map(),messages:[],resolved:false,declined:false,failed:false,tail:Promise.resolve(),status:'Awaiting Cookie and GRAH (0/2). No ban has been issued.'};
     cases.set(id,review);
     const timer=setTimeout(()=>serialize(review,async()=>{
       if(review.resolved)return;
@@ -98,11 +117,10 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
       await record(guild,'Raid review expired','Case '+review.id+' | User '+(actorId||'unknown')+' | '+review.status);
     }).catch(()=>{}),REVIEW_MS);
     timer.unref?.();review.timer=timer;
-    const embed={title:'Delta Crew | Security review',color:0xC8102E,description:'User: '+actor+' ('+(actorId||'unavailable')+')\nReason: '+reason+'\nBoth founders must approve before a ban and recent-message purge.'};
     await Promise.allSettled(FOUNDERS.map(async uid=>{
       try{
         const user=await client.users.fetch(uid);
-        const message=await user.send({content:review.status,embeds:[embed],components:components(review),allowedMentions:{parse:[]}});
+        const message=await user.send({content:securityFormat(actorId,actor,reason,evidence,true,review.status),components:components(review),allowedMentions:{parse:[]}});
         await serialize(review,async()=>{review.messages.push(message);await sync(review);});
       }catch(error){logger.warn('Raid alert DM failed for '+uid+': '+error.message);}
     }));
@@ -137,7 +155,7 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     containment.set(userId,{time:now,status});
     return status;
   }
-  async function contain(guild,userId,reason,knownMember){
+  async function contain(guild,userId,reason,knownMember,evidence){
     if(!userId)return;
     if([guild.ownerId,...FOUNDERS].includes(userId)){
       await notify(guild,userId+':protected-raid','Delta Crew — privileged raid activity','User: '+userId+' | '+reason+' | Protected account; immediate manual intervention required.');return;
@@ -150,7 +168,7 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     if(reviews.has(userId))return;reviews.set(userId,now);
     const member=knownMember||guild.members.cache?.get(userId);
     const actor=member?.user?.tag||member?.user?.username||userId;
-    await requestReview({id:'r'+userId+'-'+now,guild,actorId:userId,actor,reason:reason+'\nContainment: '+status});
+    await requestReview({id:'r'+userId+'-'+now,guild,actorId:userId,actor,reason:reason+'\nContainment: '+status,evidence});
   }
 
   async function auditRisk(entry,guild){
@@ -187,7 +205,7 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     const now=Date.now(),id=execution.userId;
     const samples=(nativeHits.get(id)||[]).filter(t=>now-t<60000);samples.push(now);nativeHits.set(id,samples.slice(-10));
     if(execution.ruleTriggerType===5||nativeMassRules.has(execution.ruleId)||MASS_PING.test(execution.content||'')||flood(execution.content||'')||samples.length>=2)
-      await contain(execution.guild,id,'Discord AutoMod blocked high-confidence or repeated raid messages');
+      await contain(execution.guild,id,'Discord AutoMod blocked high-confidence or repeated raid messages',undefined,execution.content);
   }
 
   async function nativeDayTimeout(rule){
@@ -256,9 +274,9 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
           await sync(review);await record(review.guild,'Raid ban failed','Case '+id+' | Creator '+review.actorId+' | '+error.message);
           await interaction.followUp({content:review.status});return;
         }
-        review.status='Approved (2/2). Creator banned; seven-day message purge requested.';
+        review.status="<:CheckMark:1558321790827372544> **User officially banned.** Approved (2/2); seven-day message purge requested.";
       }else{
-        review.declined=true;review.status='Ban declined by '+identity+'. No ban was issued.';
+        review.declined=true;review.status="<:XMark:1558321808589987890> **Request ignored.** Ban declined; protective timeout remains.";
       }
       review.resolved=true;clearTimeout(review.timer);
       await sync(review);
@@ -352,7 +370,7 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     if(!reason&&!trusted&&(text.match(/https?:\/\/|www\./gi)||[]).length>=5)reason='Link flooding';
     if(!reason&&now<raidUntil&&dupes>=2&&fingerprint.length>=40&&message.member?.joinedTimestamp&&now-message.member.joinedTimestamp<900000)reason='Repeated flood during join surge';
     if(!reason)return false;
-    await Promise.allSettled([contain(message.guild,id,reason,message.member),queueDelete(message)]);
+    await Promise.allSettled([contain(message.guild,id,reason,message.member,message.content),queueDelete(message)]);
     return true;
   }
   return {onAudit,onUpdate,onMessage,onButton,onJoin,onNative,installNative,flood};

@@ -10,17 +10,33 @@ test('high confidence flood classification and ordinary conversation',()=>{
  assert.equal(guard.flood('Welcome to the server! 😊'),null);
  assert.equal(guard.flood('Please read the following announcement and reach out to our support team with any questions you may have.'),null);
 });
-test('webhook creation removes webhook, but both founders must vote for ban',async()=>{
- const bans=[],dms=[],logs=[],timeouts=[];let deleted=0;
- const guild={id:'crew',ownerId:'owner',fetchWebhooks:async()=>new Map([['hook',{channelId:'c',delete:async()=>deleted++}]]),channels:{cache:new Map()},members:{fetch:async()=>({moderatable:true,user:{bot:false},timeout:async duration=>timeouts.push(duration)}),ban:async(id,opts)=>bans.push([id,opts.deleteMessageSeconds])}};
+test('audit-confirmed webhook creation auto-bans, sends both founder alerts and deduplicates',async()=>{
+ const bans=[],dms=[],logs=[];let deleted=0;
+ const guild={id:'crew',ownerId:'owner',fetchWebhooks:async()=>new Map([['hook',{channelId:'c',delete:async()=>deleted++}]]),channels:{cache:new Map()},members:{ban:async(id,opts)=>bans.push([id,opts.deleteMessageSeconds])}};
+ const client={user:{id:'bot'},users:{fetch:async id=>({send:async payload=>{dms.push({id,payload})}})}};
+ const guard=createWebhookGuard({client,guildId:'crew',auditType:50,logEvent:async(g,t,s)=>logs.push(t+' '+s),logger:{warn(){}}});
+ const entry={id:'1',action:50,targetId:'hook',executorId:'raider'};
+ await guard.onAudit(entry,guild);await guard.onAudit(entry,guild);
+ assert.equal(deleted,1);assert.deepEqual(bans,[['raider',604800]]);assert.equal(dms.length,2);
+ assert(dms.every(m=>m.payload.content.includes('User officially banned.')&&!m.payload.components&&m.payload.allowedMentions.parse.length===0));
+ await guard.onAudit({id:'2',action:50,targetId:'hook',executorId:'owner'},guild);
+ assert.equal(bans.length,1);assert(dms.slice(2).every(m=>m.payload.content.includes('Automatic ban unavailable')));
+});
+test('ordinary raid still needs both founders and alerts quote neutralized content',async()=>{
+ const bans=[],dms=[],logs=[],timeouts=[];
+ const member={moderatable:true,user:{id:'raider',tag:'raider',bot:false},timeout:async duration=>timeouts.push(duration)};
+ const guild={id:'crew',ownerId:'owner',members:{cache:new Map([['raider',member]]),ban:async(id,opts)=>bans.push([id,opts.deleteMessageSeconds])}};
  const client={user:{id:'bot'},users:{fetch:async id=>({send:async payload=>{const m={id,payload,edit:async p=>{m.payload=p}};dms.push(m);return m}})}};
  const guard=createWebhookGuard({client,guildId:'crew',auditType:50,logEvent:async(g,t,s)=>logs.push(t+' '+s),logger:{warn(){}}});
- await guard.onAudit({id:'1',action:50,targetId:'hook',executorId:'raider'},guild);
- assert.equal(deleted,1);assert.equal(bans.length,0);assert.equal(dms.length,2);assert.deepEqual(timeouts,[86400000]);
- const click=(id)=>({isButton:()=>true,customId:'raid-webhook:1:yes',user:{id,tag:id},inGuild:()=>false,deferUpdate:async()=>{},reply:async()=>{},followUp:async()=>{}});
+ await guard.onMessage({guildId:'crew',guild,member,author:member.user,content:'@everyone I quit',mentions:{everyone:true},delete:async()=>{}});
+ assert.equal(bans.length,0);assert.equal(dms.length,2);assert.deepEqual(timeouts,[86400000]);
+ assert(dms.every(m=>m.payload.content.includes('SECURITY ALERT')&&m.payload.content.includes('@/everyone I quit')&&m.payload.allowedMentions.parse.length===0));
+ const caseId=dms[0].payload.components[0].components[0].custom_id;
+ const click=(id)=>({isButton:()=>true,customId:caseId,user:{id,tag:id},inGuild:()=>false,deferUpdate:async()=>{},reply:async()=>{},followUp:async()=>{}});
  await guard.onButton(click(founderA));await guard.onButton(click(founderA));assert.equal(bans.length,0);
  assert(dms.every(m=>m.payload.components[0].components[0].label==='Approved (1/2)'));
  await guard.onButton(click(founderB));assert.deepEqual(bans,[['raider',604800]]);assert(logs.some(l=>l.includes('Approved by '+founderA)));assert(logs.some(l=>l.includes('Approved by '+founderB)));
+ assert(dms.every(m=>m.payload.content.includes('User officially banned.')));
 });
 
 test('confirmed webhook spam is batched by channel',async()=>{
