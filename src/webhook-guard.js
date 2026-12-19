@@ -5,6 +5,7 @@ const FOUNDERS = ['1263248306264608871', '874702650845843466'];
 const PURGE_SECONDS = 604800;
 const PREFIX = 'raid-webhook:';
 const REVIEW_MS = 86400000;
+const TIMEOUT_MS = 86400000;
 const MASS_PING = /@(?:everyone|here)\b|<@&\d+>/i;
 const RISK = (1n<<1n)|(1n<<2n)|(1n<<3n)|(1n<<4n)|(1n<<5n)|(1n<<17n)|(1n<<28n)|(1n<<29n);
 function normalize(text=''){return text.normalize('NFKC').toLowerCase().replace(/\p{Cf}/gu,'').replace(/\s+/g,' ').trim();}
@@ -24,7 +25,7 @@ function bits(value){try{return BigInt(value??0);}catch{return 0n;}}
 
 
 function createWebhookGuard({client, guildId, auditType, logEvent, logger = console}) {
-  const seen = new Map(), cases = new Map(), recent = new Map(), nativeHits = new Map(), audits = new Map(), notices = new Map(), campaigns = new Map(), reviews = new Map();
+  const seen = new Map(), cases = new Map(), recent = new Map(), nativeHits = new Map(), audits = new Map(), notices = new Map(), campaigns = new Map(), reviews = new Map(), quarantine = new Map(), containment = new Map(), directMentions = new Map(), nativeMassRules = new Set();
   const joins=[];let raidUntil=0,lastPrune=0;
   const started = Date.now();
   let lastScan = 0;
@@ -82,7 +83,8 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
         }
       }catch(error){logger.warn('Webhook history fetch failed: '+error.message);}
     }
-    await requestReview({id:String(entry.id),guild,actorId,actor,reason:'Unauthorized webhook creation | Webhook '+(targetId||'unknown')+' | Removed: '+removed});
+    const status=actorId?await applyTimeout(guild,actorId,'Audit-confirmed unauthorized webhook creation'):'Timeout unavailable: creator unknown.';
+    await requestReview({id:String(entry.id),guild,actorId,actor,reason:'Unauthorized webhook creation | Webhook '+(targetId||'unknown')+' | Removed: '+removed+'\nContainment: '+status});
   }
 
   async function requestReview({id,guild,actorId,actor,reason}){
@@ -117,16 +119,38 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     }));
   }
 
-  async function contain(guild,userId,reason){
-    if(!userId||[guild.ownerId,client.user?.id,...FOUNDERS].includes(userId))return;
-    const now=Date.now();for(const [k,t] of reviews)if(now-t>600000)reviews.delete(k);
-    if(reviews.has(userId))return;reviews.set(userId,now);
-    const member=await guild.members.fetch(userId).catch(()=>null);
+  async function applyTimeout(guild,userId,reason,knownMember){
+    if(!userId||[guild.ownerId,client.user?.id,...FOUNDERS].includes(userId))return 'Timeout unavailable: protected account.';
+    const now=Date.now();quarantine.set(userId,now+60000);
+    const prev=containment.get(userId);
+    if(prev&&now-prev.time<10000)return prev.status;
+    containment.set(userId,{time:now,status:'24-hour timeout requested; confirmation pending.'});
+    const member=knownMember||guild.members.cache?.get(userId)||await guild.members.fetch(userId).catch(()=>null);
+    let status='Timeout unavailable: member missing, Administrator, bot or insufficient role hierarchy.';
     if(member?.moderatable&&!member.user.bot){
-      try{await member.timeout(3600000,'Delta Raid Guard: '+reason);}catch(error){logger.warn('Crew timeout failed: '+error.message);}
+      try{
+        if(!member.communicationDisabledUntilTimestamp||member.communicationDisabledUntilTimestamp<now+TIMEOUT_MS-120000)
+          await member.timeout(TIMEOUT_MS,'Delta Raid Guard: '+reason);
+        status='24-hour timeout active (or a longer existing timeout retained).';
+      }catch(error){status='24-hour timeout failed; Ownership must intervene.';logger.warn('Crew timeout failed: '+error.message);}
     }
+    containment.set(userId,{time:now,status});
+    return status;
+  }
+  async function contain(guild,userId,reason,knownMember){
+    if(!userId)return;
+    if([guild.ownerId,...FOUNDERS].includes(userId)){
+      await notify(guild,userId+':protected-raid','Delta Crew — privileged raid activity','User: '+userId+' | '+reason+' | Protected account; immediate manual intervention required.');return;
+    }
+    if(userId===client.user?.id)return;
+    const now=Date.now(),prev=containment.get(userId);
+    if(prev&&now-prev.time<10000&&prev.status.includes('pending'))return;
+    const status=await applyTimeout(guild,userId,reason,knownMember);
+    for(const [k,t] of reviews)if(now-t>600000)reviews.delete(k);
+    if(reviews.has(userId))return;reviews.set(userId,now);
+    const member=knownMember||guild.members.cache?.get(userId);
     const actor=member?.user?.tag||member?.user?.username||userId;
-    await requestReview({id:'r'+userId+'-'+now,guild,actorId:userId,actor,reason});
+    await requestReview({id:'r'+userId+'-'+now,guild,actorId:userId,actor,reason:reason+'\nContainment: '+status});
   }
 
   async function auditRisk(entry,guild){
@@ -159,21 +183,41 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
   }
 
   async function onNative(execution){
-    if(execution.guild?.id!==guildId||execution.action?.type!==1||![3,5].includes(execution.ruleTriggerType))return;
+    if(execution.guild?.id!==guildId||execution.action?.type!==1||(![3,5].includes(execution.ruleTriggerType)&&!nativeMassRules.has(execution.ruleId)))return;
     const now=Date.now(),id=execution.userId;
     const samples=(nativeHits.get(id)||[]).filter(t=>now-t<60000);samples.push(now);nativeHits.set(id,samples.slice(-10));
-    if(execution.ruleTriggerType===5||MASS_PING.test(execution.content||'')||flood(execution.content||'')||samples.length>=2)
+    if(execution.ruleTriggerType===5||nativeMassRules.has(execution.ruleId)||MASS_PING.test(execution.content||'')||flood(execution.content||'')||samples.length>=2)
       await contain(execution.guild,id,'Discord AutoMod blocked high-confidence or repeated raid messages');
   }
 
+  async function nativeDayTimeout(rule){
+    const previous=rule.actions.find(action=>action.type===3);
+    const block=rule.actions.some(action=>action.type===1);
+    if(block&&previous?.metadata?.durationSeconds>=86400)return;
+    const actions=rule.actions.filter(action=>action.type!==3).map(action=>{
+      if(action.type===2)return {type:2,metadata:{channel:action.metadata.channelId}};
+      if(action.type===1)return {type:1,...(action.metadata?.customMessage?{metadata:{customMessage:action.metadata.customMessage}}:{})};
+      return {type:action.type};
+    });
+    if(!block)actions.push({type:1});
+    actions.push({type:3,metadata:{durationSeconds:Math.max(86400,previous?.metadata?.durationSeconds||0)}});
+    if(actions.length>3){logger.warn('Crew native timeout has no action slot; runtime fallback remains active');return;}
+    try{await rule.edit({actions,reason:'Delta Raid Guard: pre-send mention block and 24-hour timeout'});logger.warn('Crew native mention timeout is configured for at least 24 hours');}
+    catch(error){logger.warn('Crew native mention timeout configuration failed: '+error.message);}
+  }
   async function installNative(guild){
     if(guild?.id!==guildId)return;
     try{
       const rules=await guild.autoModerationRules.fetch();
-      for(const [type,name,metadata] of [[3,'Spam',{}],[5,'Mention spam',{mentionTotalLimit:5,mentionRaidProtectionEnabled:true}]]){
-        if(rules.some(r=>r.triggerType===type))continue;
-        try{await guild.autoModerationRules.create({name:'Delta Crew Raid Guard — '+name,eventType:1,triggerType:type,triggerMetadata:metadata,actions:[{type:1}],enabled:true,reason:'Delta Crew raid protection'});}
-        catch(error){logger.warn('Crew native AutoMod creation unavailable: '+error.message);}
+      for(const [type,name,metadata] of [[3,'Spam',{}],[5,'Mention spam',{mentionTotalLimit:5,mentionRaidProtectionEnabled:true}],[1,'Mass pings',{regexPatterns:['(?i)@(?:everyone|here)\\b','<@&[0-9]+>']}] ]){
+        let rule=rules.find(r=>type===1?r.name==='Delta Crew Raid Guard — Mass pings':r.triggerType===type);
+        if(!rule){
+          try{rule=await guild.autoModerationRules.create({name:'Delta Crew Raid Guard — '+name,eventType:1,triggerType:type,triggerMetadata:metadata,actions:[{type:1}],enabled:true,reason:'Delta Crew raid protection'});}
+          catch(error){logger.warn('Crew native AutoMod creation unavailable: '+error.message);continue;}
+        }
+        if(!rule.enabled)continue;
+        if(type===1)nativeMassRules.add(rule.id);
+        if(type===5)await nativeDayTimeout(rule);
       }
     }catch(error){logger.warn('Crew native AutoMod unavailable: '+error.message);}
   }
@@ -249,6 +293,9 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
       for(const [k,v] of campaigns)if(!v.length||now-v[v.length-1].time>=20000)campaigns.delete(k);
       for(const [k,v] of nativeHits)if(!v.length||now-v[v.length-1]>=60000)nativeHits.delete(k);
       for(const [k,v] of audits)if(!v.length||now-v[v.length-1].time>=60000)audits.delete(k);
+      for(const [k,v] of quarantine)if(v<=now)quarantine.delete(k);
+      for(const [k,v] of containment)if(now-v.time>=120000)containment.delete(k);
+      for(const [k,v] of directMentions)if(!v.length||now-v[v.length-1].time>=15000)directMentions.delete(k);
     }
     const prior=(recent.get(id)||[]).filter(row=>now-row.time<60000);
     const ping=Boolean(message.mentions?.everyone||message.mentions?.roles?.size||MASS_PING.test(text));
@@ -257,6 +304,8 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     const count=prior.filter(x=>now-x.time<5000).length, dupes=prior.filter(x=>fingerprint&&x.fingerprint===fingerprint).length;
     const trusted=message.member?.permissions?.has('ManageGuild')||message.member?.permissions?.has('MentionEveryone');
     let reason=flood(message.content||'');
+    if((quarantine.get(id)||0)>now)reason=reason||'Continued messaging after raid detection';
+    if(message.mentions?.users?.size&&!message.author.bot){const hits=(directMentions.get(id)||[]).filter(row=>now-row.time<15000);hits.push({time:now,ids:[...message.mentions.users.keys()]});directMentions.set(id,hits.slice(-30));if(!trusted&&hits.length>=3&&new Set(hits.flatMap(x=>x.ids)).size>=4)reason=reason||'Rapid rotating user mentions';}
     if(!reason&&text.length>=100&&!message.author.bot){
       const campaign=(campaigns.get(text)||[]).filter(x=>now-x.time<20000);campaign.push({time:now,id});campaigns.set(text,campaign.slice(-20));
       if(new Set(campaign.map(x=>x.id)).size>=3)reason='Coordinated long-message flood';
@@ -267,8 +316,7 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     if(!reason&&!trusted&&(text.match(/https?:\/\/|www\./gi)||[]).length>=5)reason='Link flooding';
     if(!reason&&now<raidUntil&&dupes>=2&&fingerprint.length>=40&&message.member?.joinedTimestamp&&now-message.member.joinedTimestamp<900000)reason='Repeated flood during join surge';
     if(!reason)return false;
-    try{await message.delete();}catch(error){if(error.code!==10008)logger.warn('Crew raid message delete failed: '+error.message);}
-    await contain(message.guild,id,reason);
+    await Promise.allSettled([contain(message.guild,id,reason,message.member),message.delete().catch(error=>{if(error.code!==10008)logger.warn('Crew raid message delete failed: '+error.message);})]);
     return true;
   }
   return {onAudit,onUpdate,onMessage,onButton,onJoin,onNative,installNative,flood};
