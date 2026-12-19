@@ -84,7 +84,7 @@ const client = new Client({
   intents: gatewayIntents,
   partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.User],
 });
-const webhookGuard = require('./webhook-guard').createWebhookGuard({client, guildId: crewOperations.CREW_GUILD_ID, auditType: AuditLogEvent.WebhookCreate});
+const webhookGuard = require('./webhook-guard').createWebhookGuard({client, guildId: crewOperations.CREW_GUILD_ID, auditType: AuditLogEvent.WebhookCreate, logEvent: crewSecurityLog});
 client.on(Events.GuildAuditLogEntryCreate, (entry, guild) => webhookGuard.onAudit(entry, guild).catch(error => console.error('Webhook audit:', error.message)));
 client.on(Events.WebhooksUpdate || Events.WebhookUpdate || 'webhooksUpdate', channel => webhookGuard.onUpdate(channel).catch(error => console.error('Webhook update:', error.message)));
 client.on(Events.MessageCreate, message => webhookGuard.onMessage(message).catch(error => console.error('Webhook message:', error.message)));
@@ -926,6 +926,28 @@ async function sendServerLog(guild, embed, pingLeadership = false) {
   } catch (error) {
     console.error('Could not send server log:', error);
   }
+}
+
+async function crewSecurityLog(guild, title, description) {
+  if (guild.id !== crewOperations.CREW_GUILD_ID) return;
+  const stored = await effectiveGuildConfig(guild.id).catch(() => config);
+  const ids = [process.env.CREW_SECURITY_LOG_CHANNEL_ID, stored.logChannelId].filter(Boolean);
+  const privateLog = channel => channel?.guildId === guild.id && channel.isTextBased() && typeof channel.send === 'function' && channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) === false;
+  let channel = null;
+  for (const id of ids) {
+    const found = await guild.channels.fetch(id).catch(() => null);
+    if (privateLog(found)) { channel = found; break; }
+  }
+  if (!channel) {
+    const channels = await guild.channels.fetch();
+    channel = channels.find(item => privateLog(item) && ['security-logs','server-logs','audit-logs','raid-logs'].includes(item.name));
+  }
+  if (!channel) {
+    const fallback = await guild.channels.fetch('1558607640123408504').catch(() => null);
+    if (privateLog(fallback)) channel = fallback;
+  }
+  if (!channel) throw new Error('No private Crew security log channel; configure CREW_SECURITY_LOG_CHANNEL_ID.');
+  await channel.send({embeds:[{title,color:0xC8102E,description:description.slice(0,4096),timestamp:new Date().toISOString()}],allowedMentions:{parse:[]}});
 }
 
 async function configuredLogChannel(guild) {
@@ -1824,6 +1846,7 @@ client.on(Events.InviteCreate, async (invite) => {
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
+  if (interaction.isButton() && interaction.customId.startsWith('raid-webhook:')) { await webhookGuard.onButton(interaction).catch(error => console.error('Raid review button:', error.message)); return; }
   if (interaction.isButton() && interaction.customId.startsWith('crew-task:')) { await crewOperations.handleButton(interaction); return; }
   if (interaction.isChatInputCommand() && interaction.commandName === 'crew-role') { await crewOperations.handleRole(interaction); return; }
   if (interaction.isChatInputCommand() && interaction.commandName === 'crew-task') { await crewOperations.handleTask(interaction); return; }
