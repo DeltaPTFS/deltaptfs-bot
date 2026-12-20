@@ -112,7 +112,7 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
 
   async function requestReview({id,guild,actorId,actor,reason,evidence}){
     if(cases.has(id))return;
-    const review={id,guild,actorId,actor,reason,evidence,approvedBy:null,messages:[],resolved:false,declined:false,failed:false,tail:Promise.resolve(),status:'Awaiting approval from Cookie or GRAH. No ban has been issued.'};
+    const review={id,guild,actorId,actor,reason,evidence,approvedBy:null,messages:[],resolved:false,declined:false,failed:false,tail:Promise.resolve(),status:actorId===guild.ownerId?'Awaiting approval from Cookie or GRAH. Discord cannot ban the server owner.':'Awaiting approval from Cookie or GRAH. No ban has been issued.'};
     cases.set(id,review);
     const timer=setTimeout(()=>serialize(review,async()=>{
       if(review.resolved)return;
@@ -151,7 +151,7 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
   }
 
   async function applyTimeout(guild,userId,reason,knownMember){
-    if(!userId||[guild.ownerId,client.user?.id,...FOUNDERS].includes(userId))return 'Timeout unavailable: protected account.';
+    if(!userId||[guild.ownerId,client.user?.id,...FOUNDERS].includes(userId))return 'Automatic timeout skipped for leadership; ban review remains available.';
     const now=Date.now();quarantine.set(userId,now+60000);
     const prev=containment.get(userId);
     if(prev&&now-prev.time<10000)return prev.status;
@@ -170,9 +170,6 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
   }
   async function contain(guild,userId,reason,knownMember,evidence){
     if(!userId)return;
-    if([guild.ownerId,...FOUNDERS].includes(userId)){
-      await notify(guild,userId+':protected-raid','Delta Crew — privileged raid activity',reason,{actorId:userId,actor:knownMember?.user?.tag||guild.members.cache?.get(userId)?.user?.tag||userId,evidence,status:'Protected leadership account — Raid Guard did not issue a timeout or ban. Review manually.'});return;
-    }
     if(userId===client.user?.id)return;
     const now=Date.now(),prev=containment.get(userId);
     if(prev&&now-prev.time<10000&&prev.status.includes('pending'))return;
@@ -201,7 +198,7 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
     if(active.length===4||(destructive===2&&[12,32,142].includes(kind))){
       await notify(guild,actor+':destructive','Delta Crew — destructive activity surge','Actor: '+actor+' | '+active.length+' destructive/moderation actions in 60 seconds.',{actorId:actor,actor:entry.executor?.tag||actor});
       // Moderators may legitimately ban several raiders. Only destructive infrastructure changes request review.
-      if(destructive>=2&&!FOUNDERS.includes(actor)&&actor!==guild.ownerId){
+      if(destructive>=2){
         await requestReview({id:'a'+entry.id,guild,actorId:actor,actor:entry.executor?.tag||actor,reason:'Repeated destructive administrative actions'});
       }
     }
@@ -264,9 +261,9 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
       const voter=user.tag||user.username||user.id;
       const identity=voter+' ('+user.id+')';
       if(action==='yes'){
-        if(!review.actorId||[review.guild.ownerId,client.user?.id,...FOUNDERS].includes(review.actorId)){
-          await respond('Creator is unknown or protected; manual review required.');return;
-        }
+        if(!review.actorId){await respond('Creator is unknown; manual review required.');return;}
+        if(review.actorId===review.guild.ownerId){await respond('Discord does not allow bots to ban the server owner. Transfer ownership or resolve manually.');return;}
+        if(review.actorId===client.user?.id){await respond('The bot cannot ban itself.');return;}
         try{
           await review.guild.members.ban(review.actorId,{deleteMessageSeconds:PURGE_SECONDS,reason:'Delta Crew: raid review — approved by founder '+user.id});
         }catch(error){
