@@ -22,7 +22,7 @@ test('audit-confirmed webhook creation auto-bans, sends both founder alerts and 
  await guard.onAudit({id:'2',action:50,targetId:'hook',executorId:'owner'},guild);
  assert.equal(bans.length,1);assert(dms.slice(2).every(m=>m.payload.content.includes('Automatic ban unavailable')));
 });
-test('ordinary raid still needs both founders and alerts quote neutralized content',async()=>{
+test('one founder approves a raid, both DMs lock, and subsequent votes cannot ban twice',async()=>{
  const bans=[],dms=[],logs=[],timeouts=[];
  const member={moderatable:true,user:{id:'raider',tag:'raider',bot:false},timeout:async duration=>timeouts.push(duration)};
  const guild={id:'crew',ownerId:'owner',members:{cache:new Map([['raider',member]]),ban:async(id,opts)=>bans.push([id,opts.deleteMessageSeconds])}};
@@ -35,10 +35,13 @@ test('ordinary raid still needs both founders and alerts quote neutralized conte
  const click=(id)=>({isButton:()=>true,customId:caseId,user:{id,tag:id},inGuild:()=>false,deferUpdate:async()=>{},reply:async()=>{},followUp:async()=>{}});
  const react=(message,id)=>guard.onReaction({message:{id:message.id},emoji:{id:'1558321790827372544'}},{id,tag:id});
  assert.equal(await react(dms[0],founderB),false); // cannot vote on other founder's DM
- await react(dms[0],founderA);await guard.onButton(click(founderA));assert.equal(bans.length,0);
- assert(dms.every(m=>m.payload.components[0].components[0].label==='Approved (1/2)'));
- await react(dms[1],founderB);assert.deepEqual(bans,[['raider',604800]]);assert(logs.some(l=>l.includes('Approved by '+founderA)));assert(logs.some(l=>l.includes('Approved by '+founderB)));
- assert(dms.every(m=>m.payload.content.includes('User officially banned.')));
+ await Promise.all([react(dms[0],founderA),guard.onButton(click(founderB))]);
+ assert.deepEqual(bans,[['raider',604800]]);
+ assert(dms.every(m=>m.payload.components[0].components[0].label==='Approved'&&m.payload.components[0].components.every(button=>button.disabled)));
+ assert(dms.every(m=>m.payload.content.includes('User officially banned.')&&m.payload.content.includes('Approved by')));
+ assert.equal(logs.filter(l=>l.includes('Raid review decision')).length,1);
+ assert(logs.some(l=>l.includes('Approved by: '+founderA)||l.includes('Approved by: '+founderB)));
+ await guard.onButton(click(founderA));await react(dms[1],founderB);assert.equal(bans.length,1);
 });
 
 test('confirmed webhook spam is batched by channel',async()=>{
@@ -75,4 +78,18 @@ test('protected founder receives branded alert with divider and safe evidence, n
  await guard.onMessage({guildId:'crew',guild,member,author:member.user,content:'@everyone testing *spam*',mentions:{everyone:true},delete:async()=>{}});
  assert.equal(timeouts,0);assert.equal(bans,0);assert.equal(dms.length,2);
  assert(dms.every(m=>m.content.includes('SECURITY ALERT')&&m.content.includes('@/everyone testing')&&m.content.includes('Delta Crew')&&m.files[0].endsWith('crew-divider.png')&&!m.components));
+});
+
+test('failed ban remains retryable and never falsely shows Approved',async()=>{
+ const dms=[];let attempts=0;
+ const user={id:'raider',tag:'raider',bot:false},member={user,moderatable:true,timeout:async()=>{}};
+ const guild={id:'crew',ownerId:'owner',members:{cache:new Map([['raider',member]]),ban:async()=>{if(++attempts===1)throw Error('missing permission');}}};
+ const client={user:{id:'bot'},users:{fetch:async id=>({send:async payload=>{const m={id,payload,react:async()=>{},edit:async p=>{m.payload=p}};dms.push(m);return m;}})}};
+ const guard=createWebhookGuard({client,guildId:'crew',auditType:50,logger:{warn(){}}});
+ await guard.onMessage({guildId:'crew',guild,member,author:user,content:'@everyone I quit',mentions:{everyone:true},delete:async()=>{}});
+ const click=id=>({isButton:()=>true,customId:dms[0].payload.components[0].components[0].custom_id,user:{id},inGuild:()=>false,deferUpdate:async()=>{},reply:async()=>{},followUp:async()=>{}});
+ await guard.onButton(click(founderA));
+ assert(dms.every(m=>m.payload.components[0].components[0].label==='Retry Ban'&&!m.payload.components[0].components[0].disabled));
+ await guard.onButton(click(founderB));
+ assert.equal(attempts,2);assert(dms.every(m=>m.payload.components[0].components[0].label==='Approved'&&m.payload.components[0].components[0].disabled));
 });

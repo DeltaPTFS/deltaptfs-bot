@@ -2,7 +2,7 @@
 const {join}=require('node:path');
 const DIVIDER=join(__dirname,'../assets/crew-divider.png');
 
-// Audit-confirmed prohibited webhook creation is automatically banned; other bans require both founders.
+// Audit-confirmed prohibited webhook creation is automatically banned; ordinary bans require one verified founder.
 const FOUNDERS = ['1263248306264608871', '874702650845843466'];
 const PURGE_SECONDS = 604800;
 const PREFIX = 'raid-webhook:';
@@ -53,7 +53,7 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
   }
   function components(review) {
     return [{type:1,components:[
-      {type:2,style:3,label:review.approvals.size ? 'Approved ('+review.approvals.size+'/2)'+(review.failed?' — Retry Ban':'') : 'Yes — Approve (0/2)',custom_id:PREFIX+guildId+':'+review.id+':yes',disabled:review.resolved||!review.actorId},
+      {type:2,style:3,label:review.approvedBy ? 'Approved' : (review.failed?'Retry Ban':'Yes — Approve'),custom_id:PREFIX+guildId+':'+review.id+':yes',disabled:review.resolved||!review.actorId},
       {type:2,style:4,label:review.declined?'Declined':'No — Do Not Ban',custom_id:PREFIX+guildId+':'+review.id+':no',disabled:review.resolved}
     ]}];
   }
@@ -112,11 +112,11 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
 
   async function requestReview({id,guild,actorId,actor,reason,evidence}){
     if(cases.has(id))return;
-    const review={id,guild,actorId,actor,reason,evidence,approvals:new Map(),messages:[],resolved:false,declined:false,failed:false,tail:Promise.resolve(),status:'Awaiting Cookie and GRAH (0/2). No ban has been issued.'};
+    const review={id,guild,actorId,actor,reason,evidence,approvedBy:null,messages:[],resolved:false,declined:false,failed:false,tail:Promise.resolve(),status:'Awaiting approval from Cookie or GRAH. No ban has been issued.'};
     cases.set(id,review);
     const timer=setTimeout(()=>serialize(review,async()=>{
       if(review.resolved)return;
-      review.resolved=true;review.status='Review expired ('+review.approvals.size+'/2). No ban was issued.';
+      review.resolved=true;review.status='Review expired. No ban was issued.';
       await sync(review);forgetReview(review);
       await record(guild,'Raid review expired','Case '+review.id+' | User '+(actorId||'unknown')+' | '+review.status);
     }).catch(()=>{}),REVIEW_MS);
@@ -267,30 +267,23 @@ function createWebhookGuard({client, guildId, auditType, logEvent, logger = cons
         if(!review.actorId||[review.guild.ownerId,client.user?.id,...FOUNDERS].includes(review.actorId)){
           await respond('Creator is unknown or protected; manual review required.');return;
         }
-        const first=!review.approvals.has(user.id);
-        review.approvals.set(user.id,identity);
-        const count=review.approvals.size;
-        if(first)await record(review.guild,'Raid approval recorded','Case '+id+' | Creator '+review.actorId+' | Reason: '+review.reason+' | Approved by '+identity+' | '+count+'/2');
-        if(!FOUNDERS.every(uid=>review.approvals.has(uid))){
-          review.status='Approved ('+count+'/2). Waiting for the other founder. No ban has been issued.';
-          await sync(review);await respond('Your vote is recorded ('+count+'/2).');return;
-        }
         try{
-          await review.guild.members.ban(review.actorId,{deleteMessageSeconds:PURGE_SECONDS,reason:'Delta Crew: raid review — unanimously approved by both founders'});
+          await review.guild.members.ban(review.actorId,{deleteMessageSeconds:PURGE_SECONDS,reason:'Delta Crew: raid review — approved by founder '+user.id});
         }catch(error){
-          review.failed=true;review.status='Approved (2/2), but the ban failed. Check permissions and retry.';
-          await sync(review);await record(review.guild,'Raid ban failed','Case '+id+' | Creator '+review.actorId+' | '+error.message);
+          review.failed=true;review.status='Ban failed. Check permissions and retry. No ban was confirmed.';
+          await sync(review);await record(review.guild,'Raid ban failed','Case '+id+' | Creator '+review.actorId+' | Requested by '+identity+' | '+error.message);
           await respond(review.status);return;
         }
-        review.status="<:CheckMark:1558321790827372544> **User officially banned.** Approved (2/2); seven-day message purge requested.";
+        review.approvedBy=identity;review.failed=false;
+        review.status="<:CheckMark:1558321790827372544> **User officially banned.** Approved by "+safeAlertText(identity,100)+"; seven-day message purge requested.";
       }else{
         review.declined=true;review.status="<:XMark:1558321808589987890> **Request ignored.** Ban declined; protective timeout remains.";
       }
       review.resolved=true;clearTimeout(review.timer);
       await sync(review);
-      await record(review.guild,'Raid review decision','Case '+id+' | Creator '+(review.actorId||'unknown')+' | Reason: '+review.reason+' | Approvals: '+([...review.approvals.values()].join(', ')||'None')+' | Final reviewer: '+identity+' | '+review.status);
-      await respond(review.status);
+      await record(review.guild,'Raid review decision','Case '+id+' | Creator '+(review.actorId||'unknown')+' | Reason: '+review.reason+' | Approved by: '+(review.approvedBy||'None')+' | Final reviewer: '+identity+' | '+review.status);
       forgetReview(review);
+      await respond(review.status);
     });
   }
 
